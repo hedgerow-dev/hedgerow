@@ -88,6 +88,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/nonce-echo":
+            nonce = self.headers.get("X-Hedgerow-Nonce", "")
+            body = json.dumps({"echoed_nonce": nonce}).encode()
+            self.send_response(200)
+            self.send_header("X-Hedgerow-Proxy", "active")
+            if nonce:
+                self.send_header("X-Hedgerow-Nonce", nonce)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/nonce-wrong":
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("X-Hedgerow-Proxy", "active")
+            self.send_header("X-Hedgerow-Nonce", "wrong-nonce-value")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif path == "/ok/healthz":
             body = json.dumps({
                 "status": "ok",
@@ -327,7 +347,7 @@ struct LoopbackHTTPTests {
         }
 
         do {
-            _ = try await cli.fetchHealthz(baseURL: "\(server.baseURL)/bad-json")
+            _ = try await cli.fetchHealthz(baseURL: "\(server.baseURL)/bad-json", nonce: "")
             Issue.record("Expected invalidJSON error")
         } catch let error as CLIError {
             guard case .invalidJSON = error else {
@@ -372,11 +392,50 @@ struct LoopbackHTTPTests {
         let server = try EphemeralHTTPServer()
         defer { server.stop() }
         let cli = HedgerowCLI()
-        let health = try await cli.fetchHealthz(baseURL: "\(server.baseURL)/ok")
+        let health = try await cli.fetchHealthz(baseURL: "\(server.baseURL)/ok", nonce: "")
         #expect(health.status == "ok")
         #expect(health.cleanCacheHits == 4)
         #expect(health.diskCacheHits == 3)
         #expect(health.totalCached == 4)
+    }
+
+    @Test("fetchLoopback sends X-Hedgerow-Nonce, accepts match, rejects missing or wrong without leak")
+    func loopbackNonceVerification() async throws {
+        let server = try EphemeralHTTPServer()
+        defer { server.stop() }
+        let cli = HedgerowCLI()
+        let expected = "super-secret-nonce-12345"
+
+        let echoURL = try #require(URL(string: "\(server.baseURL)/nonce-echo"))
+        let echoData = try await cli.fetchLoopback(url: echoURL, nonce: expected)
+        let echoJSON = try JSONSerialization.jsonObject(with: echoData) as? [String: String]
+        #expect(echoJSON?["echoed_nonce"] == expected)
+
+        let missingURL = try #require(URL(string: "\(server.baseURL)/ok/healthz"))
+        do {
+            _ = try await cli.fetchLoopback(url: missingURL, nonce: expected)
+            Issue.record("Expected missing response nonce rejection")
+        } catch let error as CLIError {
+            guard case .loopbackRejected(let detail) = error else {
+                Issue.record("Expected loopbackRejected, got \(error)")
+                return
+            }
+            #expect(detail == "Invalid or missing X-Hedgerow-Nonce header.")
+            #expect(!detail.contains(expected))
+        }
+
+        let wrongURL = try #require(URL(string: "\(server.baseURL)/nonce-wrong"))
+        do {
+            _ = try await cli.fetchLoopback(url: wrongURL, nonce: expected)
+            Issue.record("Expected wrong response nonce rejection")
+        } catch let error as CLIError {
+            guard case .loopbackRejected(let detail) = error else {
+                Issue.record("Expected loopbackRejected, got \(error)")
+                return
+            }
+            #expect(detail == "Invalid or missing X-Hedgerow-Nonce header.")
+            #expect(!detail.contains(expected))
+        }
     }
 }
 
@@ -600,8 +659,36 @@ struct HelperTests {
         #expect(AppState.csvCell("@SUM(A1:A2)") == "\"'@SUM(A1:A2)\"")
         #expect(AppState.csvCell("\t=1") == "\"'\t=1\"")
         #expect(AppState.csvCell("\r=1") == "\"'\r=1\"")
+        #expect(AppState.csvCell(" =1+1") == "\"' =1+1\"")
+        #expect(AppState.csvCell("\n=1+1") == "\"'\n=1+1\"")
         #expect(AppState.csvCell("he\"llo") == "\"he\"\"llo\"")
         #expect(AppState.csvCell("normal-pkg") == "\"normal-pkg\"")
+    }
+
+    @Test("isSafeExecutable accepts 0755 user-owned file and rejects 0777 and 0775")
+    func isSafeExecutablePermissions() throws {
+        let dir = try TempDirectory(prefix: "hedgerow-exec-")
+        let good = try dir.writeExecutable("good-bin", script: "#!/bin/sh\nexit 0\n")
+        #expect(HedgerowCLI.isSafeExecutable(atPath: good.path))
+
+        let groupWritable = try dir.writeExecutable("gw-bin", script: "#!/bin/sh\nexit 0\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: groupWritable.path)
+        #expect(!HedgerowCLI.isSafeExecutable(atPath: groupWritable.path))
+
+        let worldWritable = try dir.writeExecutable("ww-bin", script: "#!/bin/sh\nexit 0\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: worldWritable.path)
+        #expect(!HedgerowCLI.isSafeExecutable(atPath: worldWritable.path))
+    }
+
+    @Test("readDaemonNonce reads regular JSON file and refuses symlink")
+    func readDaemonNonceRejectsSymlink() throws {
+        let dir = try TempDirectory(prefix: "hedgerow-nonce-")
+        let stateFile = try dir.write("daemon.json", string: "{\"nonce\":\"abc-123\"}")
+        #expect(HedgerowCLI.readDaemonNonce(statePath: stateFile) == "abc-123")
+
+        let linkURL = dir.path("daemon-link.json")
+        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: stateFile)
+        #expect(HedgerowCLI.readDaemonNonce(statePath: linkURL) == nil)
     }
 
     @Test("HealthzResponse.totalCached does not double-count diskCacheHits")

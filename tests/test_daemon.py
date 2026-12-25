@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -9,20 +10,25 @@ import sys
 import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from buckthorn import proxy as bkt_proxy
 
+from hedgerow import daemon as daemon_mod
 from hedgerow.cli import main
-from hedgerow.config import ConfigError
+from hedgerow.config import ConfigError, load_config
 from hedgerow.daemon import (
     _HOOK_PROBE_PY,
     BYPASS_ENV_VARS,
     _parse_pause_duration,
+    _proxy_supports_nonce,
     collect_shell_status,
+    collect_status,
     daemon_state_path,
     query_health,
+    serve_daemon,
 )
 
 
@@ -47,9 +53,11 @@ def test_daemon_up_status_down_idempotent(monkeypatch, tmp_path, capsys):
         assert main(["status", "--json"]) == 0
         status = json.loads(capsys.readouterr().out)
         assert status["daemon"]["running"] is True
+        assert "nonce" not in status["daemon"]
         url = status["daemon"]["url"]
         port = urllib.parse.urlparse(url).port
-        assert query_health(url) is not None
+        state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        assert query_health(url, nonce=state_data.get("nonce")) is not None
 
         # Second `up` is idempotent.
         assert main(["up", "--port", "0"]) == 0
@@ -503,3 +511,208 @@ def test_shell_hook_zsh_strips_bypass_vars_only_for_child(monkeypatch, tmp_path,
     assert "UV_EXTRA=UNSET" in lines
     assert "OUTER_PIP=https://evil.example/simple" in lines
     assert "OUTER_UV=https://evil2.example/simple" in lines
+
+
+def _start_nonce_health_server():
+    cfg = {"reply_nonce": None, "received_nonces": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            if self.path != "/healthz":
+                self.send_response(404)
+                self.end_headers()
+                return
+            cfg["received_nonces"].append(self.headers.get("X-Hedgerow-Nonce"))
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Hedgerow-Proxy", "active")
+            if cfg["reply_nonce"] is not None:
+                self.send_header("X-Hedgerow-Nonce", cfg["reply_nonce"])
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, thread, url, cfg
+
+
+def test_query_health_sends_and_validates_nonce():
+    server, thread, url, cfg = _start_nonce_health_server()
+    try:
+        # No nonce requested: header omitted and health returned.
+        cfg["reply_nonce"] = None
+        assert query_health(url) == {"ok": True}
+        assert cfg["received_nonces"][-1] is None
+
+        # Matching nonce succeeds and sends X-Hedgerow-Nonce.
+        cfg["reply_nonce"] = "abc-123"
+        assert query_health(url, nonce="abc-123") == {"ok": True}
+        assert cfg["received_nonces"][-1] == "abc-123"
+
+        # Missing response nonce is rejected.
+        cfg["reply_nonce"] = None
+        assert query_health(url, nonce="abc-123") is None
+        assert cfg["received_nonces"][-1] == "abc-123"
+
+        # Mismatched response nonce is rejected.
+        cfg["reply_nonce"] = "wrong-nonce"
+        assert query_health(url, nonce="abc-123") is None
+
+        # Non-ASCII response nonce is rejected cleanly without TypeError.
+        cfg["reply_nonce"] = "\xe9\xe8"
+        assert query_health(url, nonce="abc-123") is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_hook_probe_sends_and_validates_nonce(tmp_path):
+    for forbidden in ('"', "$", "\\"):
+        assert forbidden not in _HOOK_PROBE_PY
+
+    server, thread, url, cfg = _start_nonce_health_server()
+    state_file = tmp_path / "daemon.json"
+    state_file.write_text(
+        json.dumps({"pid": os.getpid(), "url": url, "nonce": "probe-nonce-42"}),
+        encoding="utf-8",
+    )
+    try:
+        cfg["reply_nonce"] = "probe-nonce-42"
+        ok = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(state_file)],
+            text=True,
+            capture_output=True,
+        )
+        assert ok.returncode == 0
+        assert ok.stdout.strip() == url
+        assert cfg["received_nonces"][-1] == "probe-nonce-42"
+
+        # Missing response nonce is rejected.
+        cfg["reply_nonce"] = None
+        missing = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(state_file)],
+            text=True,
+            capture_output=True,
+        )
+        assert missing.returncode == 0
+        assert missing.stdout == ""
+
+        # Wrong response nonce is rejected.
+        cfg["reply_nonce"] = "spoofed"
+        wrong = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(state_file)],
+            text=True,
+            capture_output=True,
+        )
+        assert wrong.returncode == 0
+        assert wrong.stdout == ""
+
+        # Non-ASCII response nonce is rejected without crashing.
+        cfg["reply_nonce"] = "\xe9"
+        non_ascii = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(state_file)],
+            text=True,
+            capture_output=True,
+        )
+        assert non_ascii.returncode == 0
+        assert non_ascii.stdout == ""
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_serve_daemon_writes_nonce_and_status_omits_it(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
+    cfg = load_config(no_config=True)
+    cfg.proxy.osv = False
+    state_file = daemon_state_path()
+
+    @dataclasses.dataclass
+    class FakeProxyConfig:
+        pypi_upstream: str = ""
+        npm_upstream: str = ""
+        hf_upstream: str = ""
+        max_bytes: int = 0
+        cache_dir: Path | None = None
+        cache_max_bytes: int = 0
+        min_age_seconds: int = 0
+        enable_hayward: bool = True
+        osv_snapshot: object = None
+        allow_entries: list[dict[str, str]] = dataclasses.field(default_factory=list)
+        ack_entries: list[dict[str, str]] = dataclasses.field(default_factory=list)
+        auth_nonce: str = ""
+
+    observed: dict[str, object] = {}
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 45678)
+
+        def serve_forever(self):
+            raw = json.loads(state_file.read_text(encoding="utf-8"))
+            observed["mode"] = state_file.stat().st_mode & 0o777
+            observed["state_nonce"] = raw.get("nonce")
+            observed["status"] = collect_status(cfg)
+
+        def shutdown(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    def fake_start_server(proxy_cfg, host, port, allow_non_loopback=False):
+        observed["cfg_nonce"] = proxy_cfg.auth_nonce
+        return FakeServer(), object(), "http://127.0.0.1:45678"
+
+    def fake_query_health(url, timeout=1.5, nonce=None):
+        observed["queried_nonce"] = nonce
+        return {"ok": True}
+
+    monkeypatch.setattr(bkt_proxy, "ProxyConfig", FakeProxyConfig)
+    monkeypatch.setattr(bkt_proxy, "start_server", fake_start_server)
+    monkeypatch.setattr(daemon_mod, "query_health", fake_query_health)
+
+    assert serve_daemon(cfg, "127.0.0.1", 0, state_path=state_file) == 0
+    nonce = observed["cfg_nonce"]
+    assert isinstance(nonce, str) and len(nonce) >= 24
+    assert observed["state_nonce"] == nonce
+    assert observed["queried_nonce"] == nonce
+    if os.name != "nt":
+        assert observed["mode"] == 0o600
+    status = observed["status"]
+    assert isinstance(status, dict)
+    assert status["daemon"]["running"] is True
+    assert "nonce" not in status["daemon"]
+    assert nonce not in json.dumps(status)
+
+
+def test_real_daemon_nonce_when_supported(monkeypatch, tmp_path, capsys):
+    if not _proxy_supports_nonce():
+        pytest.skip("installed buckthorn ProxyConfig does not yet support auth_nonce")
+    _isolate_xdg(monkeypatch, tmp_path)
+    try:
+        assert main(["up", "--port", "0"]) == 0
+        capsys.readouterr()
+        state_file = daemon_state_path()
+        if os.name != "nt":
+            assert (state_file.stat().st_mode & 0o777) == 0o600
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        nonce = raw.get("nonce")
+        assert isinstance(nonce, str) and nonce
+        assert query_health(raw["url"], nonce=nonce) is not None
+        assert query_health(raw["url"], nonce="wrong") is None
+
+        assert main(["status", "--json"]) == 0
+        status_text = capsys.readouterr().out
+        assert nonce not in status_text
+        assert "nonce" not in json.loads(status_text)["daemon"]
+    finally:
+        main(["down"])

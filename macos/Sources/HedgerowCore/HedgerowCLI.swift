@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct CLIResult: Sendable {
@@ -79,7 +80,35 @@ public actor HedgerowCLI {
         self.binaryPathProvider = binaryPathProvider
     }
 
-    // MARK: - Binary Discovery
+    // MARK: - Binary Discovery & Ownership
+
+    public nonisolated static func isSafeExecutable(atPath path: String) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            return false
+        }
+        let uid = getuid()
+        var lst = Darwin.stat()
+        guard lstat(path, &lst) == 0 else {
+            return false
+        }
+        guard lst.st_uid == uid || lst.st_uid == 0 else {
+            return false
+        }
+        var st = Darwin.stat()
+        guard stat(path, &st) == 0 else {
+            return false
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        guard st.st_uid == uid || st.st_uid == 0 else {
+            return false
+        }
+        guard (st.st_mode & 0o022) == 0 else {
+            return false
+        }
+        return true
+    }
 
     public nonisolated static func findHedgerowBinary() -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -91,7 +120,7 @@ public actor HedgerowCLI {
         candidates.append("/opt/homebrew/bin/hedgerow")
         candidates.append("/usr/local/bin/hedgerow")
 
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        for path in candidates where isSafeExecutable(atPath: path) {
             return URL(fileURLWithPath: path)
         }
         return nil
@@ -105,10 +134,69 @@ public actor HedgerowCLI {
             "/opt/homebrew/bin/uv",
             "/usr/local/bin/uv"
         ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        for path in candidates where isSafeExecutable(atPath: path) {
             return URL(fileURLWithPath: path)
         }
         return nil
+    }
+
+    public nonisolated static func readDaemonNonce(statePath: URL? = nil) -> String? {
+        let path: String
+        if let statePath {
+            path = statePath.path
+        } else if let xdg = ProcessInfo.processInfo.environment["XDG_STATE_HOME"], !xdg.isEmpty {
+            path = URL(fileURLWithPath: xdg, isDirectory: true)
+                .appendingPathComponent("hedgerow/daemon.json").path
+        } else {
+            path = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".local/state/hedgerow/daemon.json").path
+        }
+
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = Darwin.stat()
+        guard fstat(fd, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard st.st_size > 0 && st.st_size <= Int64(maxLoopbackBytes) else { return nil }
+
+        var data = Data()
+        data.reserveCapacity(Int(st.st_size))
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return read(fd, base, min(ptr.count, maxLoopbackBytes + 1 - data.count))
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if bytesRead == 0 { break }
+            data.append(contentsOf: buffer[0..<bytesRead])
+            if data.count > maxLoopbackBytes { return nil }
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let nonce = obj["nonce"] as? String,
+              !nonce.isEmpty else {
+            return nil
+        }
+        return nonce
+    }
+
+    private nonisolated static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let aBytes = Array(a.utf8)
+        let bBytes = Array(b.utf8)
+        var diff: UInt8 = aBytes.count == bBytes.count ? 0 : 1
+        let count = max(aBytes.count, bBytes.count)
+        for i in 0..<count {
+            let x = i < aBytes.count ? aBytes[i] : 0
+            let y = i < bBytes.count ? bBytes[i] : 0
+            diff |= x ^ y
+        }
+        return diff == 0
     }
 
     public nonisolated static func logFolderURL() -> URL {
@@ -291,7 +379,7 @@ public actor HedgerowCLI {
 
     // MARK: - Loopback HTTP Poller
 
-    func fetchLoopback(url: URL) async throws -> Data {
+    func fetchLoopback(url: URL, nonce: String? = nil) async throws -> Data {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" else {
             throw CLIError.invalidLoopbackURL
         }
@@ -301,6 +389,13 @@ public actor HedgerowCLI {
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.5)
         request.httpMethod = "GET"
+        let expectedNonce: String?
+        if let nonce, !nonce.isEmpty {
+            request.setValue(nonce, forHTTPHeaderField: "X-Hedgerow-Nonce")
+            expectedNonce = nonce
+        } else {
+            expectedNonce = nil
+        }
 
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -312,6 +407,12 @@ public actor HedgerowCLI {
         let headerValue = http.value(forHTTPHeaderField: "X-Hedgerow-Proxy")
         guard headerValue == "active" else {
             throw CLIError.loopbackRejected(detail: "Missing X-Hedgerow-Proxy: active header.")
+        }
+        if let expectedNonce {
+            guard let responseNonce = http.value(forHTTPHeaderField: "X-Hedgerow-Nonce"),
+                  Self.constantTimeEquals(responseNonce, expectedNonce) else {
+                throw CLIError.loopbackRejected(detail: "Invalid or missing X-Hedgerow-Nonce header.")
+            }
         }
 
         var buffer = Data()
@@ -325,15 +426,16 @@ public actor HedgerowCLI {
         return buffer
     }
 
-    func fetchHealthz(baseURL: String) async throws -> HealthzResponse {
+    func fetchHealthz(baseURL: String, nonce: String? = nil) async throws -> HealthzResponse {
         guard let url = URL(string: baseURL)?.appendingPathComponent("healthz") else {
             throw CLIError.invalidLoopbackURL
         }
-        let data = try await fetchLoopback(url: url)
+        let resolvedNonce = nonce ?? Self.readDaemonNonce()
+        let data = try await fetchLoopback(url: url, nonce: resolvedNonce)
         return try decodeJSON(HealthzResponse.self, from: data)
     }
 
-    func fetchEvents(baseURL: String, since: Int) async throws -> EventsResponse {
+    func fetchEvents(baseURL: String, since: Int, nonce: String? = nil) async throws -> EventsResponse {
         guard var components = URLComponents(string: baseURL) else {
             throw CLIError.invalidLoopbackURL
         }
@@ -342,7 +444,8 @@ public actor HedgerowCLI {
         guard let url = components.url else {
             throw CLIError.invalidLoopbackURL
         }
-        let data = try await fetchLoopback(url: url)
+        let resolvedNonce = nonce ?? Self.readDaemonNonce()
+        let data = try await fetchLoopback(url: url, nonce: resolvedNonce)
         return try decodeJSON(EventsResponse.self, from: data)
     }
 
@@ -352,7 +455,15 @@ public actor HedgerowCLI {
         guard let uv = Self.findUvBinary() else {
             throw CLIError.nonZeroExit(code: 127, detail: "uv is not installed. Run: pip install hedgerow")
         }
-        let res = try await run(executable: uv, arguments: ["tool", "install", "hedgerow"], timeout: 180)
+        let rawVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version: String
+        if let rawVersion, !rawVersion.isEmpty {
+            version = rawVersion
+        } else {
+            version = "0.1.2"
+        }
+        let res = try await run(executable: uv, arguments: ["tool", "install", "hedgerow==\(version)"], timeout: 180)
         if res.exitCode != 0 {
             throw CLIError.nonZeroExit(code: res.exitCode, detail: res.stderrString.isEmpty ? res.stdoutString : res.stderrString)
         }

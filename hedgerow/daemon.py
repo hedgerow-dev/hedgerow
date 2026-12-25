@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import difflib
+import hmac
 import importlib.metadata
 import importlib.util
 import json
@@ -11,6 +13,7 @@ import math
 import os
 import pickle
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -57,7 +60,7 @@ _UNTIL_RE = re.compile(r"^until\s+(\d{1,2}):(\d{2})$", re.IGNORECASE)
 _HOOK_START = "# >>> hedgerow >>>"
 _HOOK_END = "# <<< hedgerow <<<"
 _HOOK_PROBE_PY = (
-    "import json, os, stat, sys, urllib.parse, urllib.request\n"
+    "import hmac, json, os, stat, sys, urllib.parse, urllib.request\n"
     "from datetime import datetime, timezone\n"
     "fd = -1\n"
     "try:\n"
@@ -89,9 +92,17 @@ _HOOK_PROBE_PY = (
     "                    raise SystemExit(0)\n"
     "            except ValueError:\n"
     "                pass\n"
+    "        n = d.get('nonce')\n"
+    "        hdrs = {'X-Hedgerow-Nonce': n} if isinstance(n, str) and n else {}\n"
+    "        req = urllib.request.Request(u + '/healthz', headers=hdrs)\n"
     "        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
-    "        with op.open(u + '/healthz', timeout=0.4) as r:\n"
-    "            if r.status == 200 and r.headers.get('X-Hedgerow-Proxy') == 'active':\n"
+    "        with op.open(req, timeout=0.4) as r:\n"
+    "            rn = r.headers.get('X-Hedgerow-Nonce') or ''\n"
+    "            ok_hdr = r.headers.get('X-Hedgerow-Proxy') == 'active'\n"
+    "            ok_n = (not hdrs) or hmac.compare_digest(\n"
+    "                rn.encode('utf-8'), n.encode('utf-8')\n"
+    "            )\n"
+    "            if r.status == 200 and ok_hdr and ok_n:\n"
     "                print(u)\n"
     "except Exception:\n"
     "    pass\n"
@@ -135,21 +146,39 @@ def resolve_osv_snapshot(
     return osv_state.snapshot
 
 
+def _proxy_supports_nonce() -> bool:
+    return "auth_nonce" in {f.name for f in dataclasses.fields(bkt_proxy.ProxyConfig)}
+
+
+def _state_nonce(data: Mapping[str, Any] | None) -> str | None:
+    if not data:
+        return None
+    val = data.get("nonce")
+    return val if isinstance(val, str) and val else None
+
+
 def _loopback_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def query_health(url: str, timeout: float = 1.5) -> dict[str, Any] | None:
+def query_health(url: str, timeout: float = 1.5, nonce: str | None = None) -> dict[str, Any] | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return None
     target = url.rstrip("/") + "/healthz"
-    req = urllib.request.Request(target, method="GET")  # noqa: S310
+    use_nonce = nonce if isinstance(nonce, str) and nonce else None
+    headers = {"X-Hedgerow-Nonce": use_nonce} if use_nonce else {}
+    req = urllib.request.Request(target, headers=headers, method="GET")  # noqa: S310
     try:
         with _loopback_opener().open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             if resp.headers.get("X-Hedgerow-Proxy") != "active":
+                return None
+            if use_nonce and not hmac.compare_digest(
+                (resp.headers.get("X-Hedgerow-Nonce") or "").encode("utf-8"),
+                use_nonce.encode("utf-8"),
+            ):
                 return None
             raw = resp.read(_MAX_HEALTH_BYTES + 1)
             if len(raw) > _MAX_HEALTH_BYTES:
@@ -206,6 +235,8 @@ def read_daemon_state(path: Path | None = None) -> dict[str, Any] | None:
 def build_proxy_config(
     config: HedgerowConfig,
     osv_snapshot: bkt_osv.Snapshot | None,
+    *,
+    auth_nonce: str = "",
 ) -> bkt_proxy.ProxyConfig:
     ps = config.proxy
     max_bytes = bkt_proxy.parse_byte_size(ps.max_bytes)
@@ -215,19 +246,22 @@ def build_proxy_config(
     ack: list[dict[str, str]] = []
     if ps.allowlist is not None:
         allow, ack = bkt_cli._load_allowlist_file(ps.allowlist)
-    return bkt_proxy.ProxyConfig(
-        pypi_upstream=ps.pypi_upstream,
-        npm_upstream=ps.npm_upstream,
-        hf_upstream=ps.hf_upstream,
-        max_bytes=max_bytes,
-        cache_dir=ps.effective_cache_dir(),
-        cache_max_bytes=cache_max_bytes,
-        min_age_seconds=min_age_s,
-        enable_hayward=True,
-        osv_snapshot=osv_snapshot,
-        allow_entries=allow,
-        ack_entries=ack,
-    )
+    kwargs: dict[str, Any] = {
+        "pypi_upstream": ps.pypi_upstream,
+        "npm_upstream": ps.npm_upstream,
+        "hf_upstream": ps.hf_upstream,
+        "max_bytes": max_bytes,
+        "cache_dir": ps.effective_cache_dir(),
+        "cache_max_bytes": cache_max_bytes,
+        "min_age_seconds": min_age_s,
+        "enable_hayward": True,
+        "osv_snapshot": osv_snapshot,
+        "allow_entries": allow,
+        "ack_entries": ack,
+    }
+    if auth_nonce and _proxy_supports_nonce():
+        kwargs["auth_nonce"] = auth_nonce
+    return bkt_proxy.ProxyConfig(**kwargs)
 
 
 def serve_daemon(
@@ -240,7 +274,8 @@ def serve_daemon(
     try:
         with bkt_osv.consult(config.proxy.osv) as osv_state:
             snap = resolve_osv_snapshot(osv_state)
-            proxy_cfg = build_proxy_config(config, snap)
+            nonce = secrets.token_urlsafe(24) if _proxy_supports_nonce() else ""
+            proxy_cfg = build_proxy_config(config, snap, auth_nonce=nonce)
             server, _state, base_url = bkt_proxy.start_server(
                 proxy_cfg,
                 host=host,
@@ -260,17 +295,17 @@ def serve_daemon(
 
             bound_host, bound_port = server.server_address[:2]
             my_pid = os.getpid()
-            write_private_json(
-                target_state,
-                {
-                    "pid": my_pid,
-                    "host": bound_host,
-                    "port": bound_port,
-                    "url": base_url,
-                    "started_at": datetime.now(UTC).isoformat(),
-                    "config_source": str(config.source) if config.source else None,
-                },
-            )
+            state_payload: dict[str, Any] = {
+                "pid": my_pid,
+                "host": bound_host,
+                "port": bound_port,
+                "url": base_url,
+                "started_at": datetime.now(UTC).isoformat(),
+                "config_source": str(config.source) if config.source else None,
+            }
+            if nonce:
+                state_payload["nonce"] = nonce
+            write_private_json(target_state, state_payload)
             try:
                 server.serve_forever()
             finally:
@@ -330,7 +365,7 @@ def daemon_up(
         existing = read_daemon_state(target_state)
         if existing is not None:
             url = str(existing.get("url", ""))
-            if url and query_health(url) is not None:
+            if url and query_health(url, nonce=_state_nonce(existing)) is not None:
                 return 0, f"hedgerow daemon already running at {url} (pid {existing['pid']})"
 
         ensure_private_dir(state_dir())
@@ -390,7 +425,7 @@ def daemon_up(
             st = _read_raw_state(target_state)
             if st and st.get("pid") == proc.pid:
                 url = str(st.get("url", ""))
-                if url and query_health(url, timeout=0.5) is not None:
+                if url and query_health(url, timeout=0.5, nonce=_state_nonce(st)) is not None:
                     return 0, f"hedgerow daemon listening at {url} (pid {proc.pid})"
             time.sleep(0.05)
 
@@ -417,7 +452,7 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
         return 0, "hedgerow daemon is not running (cleaned stale state)"
 
     url = str(raw.get("url", ""))
-    if not url or query_health(url, timeout=1.0) is None:
+    if not url or query_health(url, timeout=1.0, nonce=_state_nonce(raw)) is None:
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)
         return (
@@ -510,7 +545,7 @@ def daemon_pause(duration: str, state_path: Path | None = None) -> tuple[int, st
         if raw is None:
             return 1, "hedgerow daemon is not running"
         url = str(raw.get("url", ""))
-        if not url or query_health(url, timeout=1.0) is None:
+        if not url or query_health(url, timeout=1.0, nonce=_state_nonce(raw)) is None:
             return 1, "hedgerow daemon is not running"
         updated = dict(raw)
         updated["paused_until"] = until.isoformat()
@@ -558,7 +593,7 @@ def _bypass_vars(env: Mapping[str, str]) -> list[str]:
 def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     cur_env = os.environ if env is None else env
     st = read_daemon_state()
-    health = query_health(str(st["url"])) if st and st.get("url") else None
+    health = query_health(str(st["url"]), nonce=_state_nonce(st)) if st and st.get("url") else None
     running = st is not None and health is not None
     paused, paused_until, pause_remaining = _pause_info(st) if running else (False, None, 0)
     audit_path = config.effective_audit_log()
@@ -709,7 +744,7 @@ def run_doctor(
         checks.append({"name": "guard_self_test", "status": "fail", "detail": str(exc)})
 
     st = read_daemon_state()
-    if st and st.get("url") and query_health(str(st["url"])) is not None:
+    if st and st.get("url") and query_health(str(st["url"]), nonce=_state_nonce(st)) is not None:
         checks.append(
             {
                 "name": "daemon",
