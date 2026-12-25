@@ -59,10 +59,23 @@ class ConfigError(ValueError):
     """Invalid or unreadable hedgerow configuration."""
 
 
+_WIN_ENV_DEFAULTS = {
+    "XDG_CONFIG_HOME": ("APPDATA", "AppData/Roaming"),
+    "XDG_CACHE_HOME": ("LOCALAPPDATA", "AppData/Local"),
+    "XDG_STATE_HOME": ("LOCALAPPDATA", "AppData/Local"),
+}
+
+
 def _xdg(env_name: str, fallback: str) -> Path:
     raw = os.environ.get(env_name, "").strip()
     if raw:
         return Path(raw).expanduser() / "hedgerow"
+    if os.name == "nt" and env_name in _WIN_ENV_DEFAULTS:
+        win_env, win_fallback = _WIN_ENV_DEFAULTS[env_name]
+        win_raw = os.environ.get(win_env, "").strip()
+        if win_raw:
+            return Path(win_raw).expanduser() / "hedgerow"
+        return Path.home() / win_fallback / "hedgerow"
     return Path.home() / fallback / "hedgerow"
 
 

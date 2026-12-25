@@ -192,7 +192,7 @@ def query_health(url: str, timeout: float = 1.5, nonce: str | None = None) -> di
 def _pid_alive(pid: int) -> bool:
     if not _valid_pid(pid):
         return False
-    if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+    if os.name != "nt" and hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
         try:
             waited_pid, _status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
@@ -205,6 +205,8 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OSError:
+        return False
     return True
 
 
@@ -322,23 +324,42 @@ def serve_daemon(
 
 @contextlib.contextmanager
 def _daemon_lock():
+    fcntl = None
+    msvcrt = None
     try:
-        import fcntl
+        import fcntl as _fcntl
+
+        fcntl = _fcntl
     except ImportError:
-        yield
-        return
+        try:
+            import msvcrt as _msvcrt
+
+            msvcrt = _msvcrt
+        except ImportError:
+            yield
+            return
     ensure_private_dir(state_dir())
     lock_file = daemon_lock_path()
     if lock_file.is_symlink():
         raise ConfigError(f"refusing symlink daemon lock: {lock_file}")
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_file, flags, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        if fcntl is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
 
 
@@ -398,15 +419,20 @@ def daemon_up(
             log_fd = os.open(log_path, flags, 0o600)
         except OSError as exc:
             return 2, f"cannot open daemon log {log_path}: {exc}"
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(state_dir()),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": log_fd,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
-            proc = subprocess.Popen(  # noqa: S603
-                cmd,
-                cwd=str(state_dir()),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=log_fd,
-                start_new_session=True,
-            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
         except OSError as exc:
             return 2, f"failed to spawn daemon: {exc}"
         finally:
@@ -468,6 +494,10 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
         return 0, "hedgerow daemon is not running"
     except PermissionError:
         return 1, f"permission denied stopping hedgerow daemon (pid {pid})"
+    except OSError as exc:
+        if os.name == "nt":
+            return 1, f"failed to stop hedgerow daemon (pid {pid}): {exc}"
+        raise
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -854,6 +884,100 @@ def render_shell_hook(shell: str) -> str:
             lines.append(f"function {tool}; _hedgerow_wrap {tool} $argv; end")
         return "\n".join(lines) + "\n"
 
+    if shell == "powershell":
+        bypass_ps = ", ".join(f'"{k}"' for k in BYPASS_ENV_VARS)
+        lines = [
+            "# hedgerow shell hook for powershell. Add: "
+            "Invoke-Expression (hedgerow shell-hook powershell | Out-String)",
+            "function _hedgerow_wrap {",
+            "    if ($args.Count -lt 1) { return }",
+            "    $tool = [string]$args[0]",
+            "    $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }",
+            "    $orig = Get-Command -Name $tool -CommandType Application "
+            "-ErrorAction SilentlyContinue | Select-Object -First 1",
+            "    if (-not $orig) {",
+            '        Write-Error "hedgerow: command not found: $tool"',
+            "        $global:LASTEXITCODE = 127",
+            "        return",
+            "    }",
+            '    if ($env:HEDGEROW_BYPASS -eq "1") {',
+            "        & $orig.Source @rest",
+            "        return",
+            "    }",
+            "    $url = $env:HEDGEROW_PROXY_URL",
+            "    if ([string]::IsNullOrEmpty($url)) {",
+            "        $baseState = if (-not [string]::IsNullOrEmpty($env:XDG_STATE_HOME)) {",
+            "            $env:XDG_STATE_HOME",
+            "        } elseif (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {",
+            "            $env:LOCALAPPDATA",
+            "        } else {",
+            '            Join-Path $HOME ".local\\state"',
+            "        }",
+            '        $stateFile = Join-Path (Join-Path $baseState "hedgerow") "daemon.json"',
+            "        if (Test-Path -LiteralPath $stateFile -PathType Leaf) {",
+            "            $item = Get-Item -LiteralPath $stateFile -Force "
+            "-ErrorAction SilentlyContinue",
+            "            if ($item -and -not "
+            "($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {",
+            "                $py = Get-Command -Name python3 -CommandType Application "
+            "-ErrorAction SilentlyContinue | Select-Object -First 1",
+            "                if (-not $py) {",
+            "                    $py = Get-Command -Name python -CommandType Application "
+            "-ErrorAction SilentlyContinue | Select-Object -First 1",
+            "                }",
+            "                if ($py) {",
+            "                    $probe = @'",
+            *_HOOK_PROBE_PY.splitlines(),
+            "'@",
+            "                    $url = ($probe | & $py.Source -I - $stateFile 2>$null "
+            "| Out-String).Trim()",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+            '    if ($url -eq "PAUSED") {',
+            "        & $orig.Source @rest",
+            "        return",
+            "    }",
+            "    if (-not [string]::IsNullOrEmpty($url)) {",
+            '        $clean = $url.TrimEnd("/")',
+            "        $proxyVars = @{",
+            '            "PIP_INDEX_URL" = "$clean/pypi/"',
+            '            "UV_DEFAULT_INDEX" = "$clean/pypi/"',
+            '            "npm_config_registry" = "$clean/npm/"',
+            '            "YARN_NPM_REGISTRY_SERVER" = "$clean/npm/"',
+            '            "HF_ENDPOINT" = "$clean/hf"',
+            '            "HF_HUB_DISABLE_XET" = "1"',
+            "        }",
+            f"        $bypassVars = @({bypass_ps})",
+            "        $saved = @{}",
+            "        foreach ($k in ($proxyVars.Keys + $bypassVars)) {",
+            '            $saved[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")',
+            "        }",
+            "        try {",
+            "            foreach ($k in $bypassVars) {",
+            '                [System.Environment]::SetEnvironmentVariable($k, $null, "Process")',
+            "            }",
+            "            foreach ($entry in $proxyVars.GetEnumerator()) {",
+            "                [System.Environment]::SetEnvironmentVariable("
+            '$entry.Key, $entry.Value, "Process")',
+            "            }",
+            "            & $orig.Source @rest",
+            "        } finally {",
+            "            foreach ($entry in $saved.GetEnumerator()) {",
+            "                [System.Environment]::SetEnvironmentVariable("
+            '$entry.Key, $entry.Value, "Process")',
+            "            }",
+            "        }",
+            "    } else {",
+            "        & hedgerow run -- $tool @rest",
+            "    }",
+            "}",
+        ]
+        for tool in tools:
+            lines.append(f'function {tool} {{ _hedgerow_wrap "{tool}" @args }}')
+        return "\n".join(lines) + "\n"
+
     raise ValueError(f"unsupported shell: {shell}")
 
 
@@ -865,6 +989,11 @@ def _default_shell_profile(shell: str, home: Path | None = None) -> Path:
         return base / ".bashrc"
     if shell == "fish":
         return base / ".config" / "fish" / "config.fish"
+    if shell == "powershell":
+        env_profile = os.environ.get("PROFILE", "").strip()
+        if env_profile and home is None:
+            return Path(env_profile).expanduser()
+        return base / "Documents" / "PowerShell" / "Microsoft.PowerShell_profile.ps1"
     raise ValueError(f"unsupported shell: {shell}")
 
 
@@ -873,6 +1002,8 @@ def _shell_hook_line(shell: str) -> str:
         return f'eval "$(hedgerow shell-hook {shell})"'
     if shell == "fish":
         return "hedgerow shell-hook fish | source"
+    if shell == "powershell":
+        return "Invoke-Expression (hedgerow shell-hook powershell | Out-String)"
     raise ValueError(f"unsupported shell: {shell}")
 
 
@@ -899,7 +1030,7 @@ def shell_install(
     dry_run: bool = False,
     path: Path | None = None,
 ) -> tuple[int, str]:
-    if shell not in ("zsh", "bash", "fish"):
+    if shell not in ("zsh", "bash", "fish", "powershell"):
         return 2, f"unsupported shell: {shell}"
 
     target = path.expanduser() if path is not None else _default_shell_profile(shell)
@@ -1013,9 +1144,17 @@ def collect_shell_status(home: Path | None = None) -> dict[str, Any]:
     base = (home or Path.home()).expanduser()
     targets: list[dict[str, Any]] = []
 
-    for shell_id in ("zsh", "bash", "fish"):
-        profile_path = _default_shell_profile(shell_id, base)
-        installed = shutil.which(shell_id) is not None
+    for shell_id, display_name in (
+        ("zsh", "zsh"),
+        ("bash", "bash"),
+        ("fish", "fish"),
+        ("powershell", "PowerShell"),
+    ):
+        profile_path = _default_shell_profile(shell_id, home)
+        if shell_id == "powershell":
+            installed = shutil.which("pwsh") is not None or shutil.which("powershell") is not None
+        else:
+            installed = shutil.which(shell_id) is not None
         text, err = _safe_read_profile_text(profile_path)
         has_hook = False
         if text is not None:
@@ -1033,11 +1172,11 @@ def collect_shell_status(home: Path | None = None) -> dict[str, Any]:
             detail = err or "hedgerow shell hook not configured"
         else:
             status = "unavailable"
-            detail = f"{shell_id} is not installed"
+            detail = f"{display_name} is not installed"
         targets.append(
             {
                 "id": shell_id,
-                "name": shell_id,
+                "name": display_name,
                 "kind": "shell",
                 "installed": installed,
                 "status": status,

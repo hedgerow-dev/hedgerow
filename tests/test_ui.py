@@ -453,3 +453,59 @@ def test_app_js_has_no_unsafe_dom_or_eval_calls() -> None:
     text = app_js.read_text(encoding="utf-8")
     for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function"):
         assert forbidden not in text
+
+
+def test_ui_shells_powershell_preview_and_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ps_profile = tmp_path / "Microsoft.PowerShell_profile.ps1"
+    monkeypatch.setenv("PROFILE", str(ps_profile))
+    server, state, thread = _start_test_ui(tmp_path, monkeypatch)
+    try:
+        port = server.bound_port
+        cookie, csrf = _auth_session(port, state.bootstrap_token)
+        auth_headers = {
+            "Cookie": cookie,
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf,
+            "Origin": f"http://127.0.0.1:{port}",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
+        status, _, raw = _raw_request(port, "GET", "/api/shells", headers={"Cookie": cookie})
+        assert status == 200
+        by_id = {t["id"]: t for t in json.loads(raw.decode("utf-8"))["targets"]}
+        assert "powershell" in by_id
+        assert by_id["powershell"]["name"] == "PowerShell"
+
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/shells/preview",
+            body=json.dumps({"shell": "powershell"}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        assert status == 200
+        preview = json.loads(raw.decode("utf-8"))
+        assert preview["ok"] is True
+        assert "Invoke-Expression (hedgerow shell-hook powershell | Out-String)" in preview["diff"]
+        assert not ps_profile.exists()
+
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/shells/apply",
+            body=json.dumps({"shell": "powershell"}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        assert status == 200
+        applied = json.loads(raw.decode("utf-8"))
+        assert applied["ok"] is True
+        assert ps_profile.is_file()
+        assert "Invoke-Expression (hedgerow shell-hook powershell | Out-String)" in (
+            ps_profile.read_text(encoding="utf-8")
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

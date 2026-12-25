@@ -343,20 +343,6 @@ def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any
 def _collect_ui_shells() -> dict[str, Any]:
     data = collect_shell_status()
     targets = list(data.get("targets") or [])
-    existing_ids = {t.get("id") for t in targets}
-    if "powershell" not in existing_ids and (os.name == "nt" or shutil.which("pwsh") is not None):
-        ps_installed = os.name == "nt" or shutil.which("pwsh") is not None
-        targets.append(
-            {
-                "id": "powershell",
-                "name": "PowerShell",
-                "kind": "shell",
-                "installed": ps_installed,
-                "status": "not_connected" if ps_installed else "unavailable",
-                "path": "$PROFILE",
-                "detail": "PowerShell hook install is not yet implemented in hedgerow.daemon",
-            }
-        )
     return {"targets": targets, "bypass_env": [k for k in BYPASS_ENV_VARS if os.environ.get(k)]}
 
 
@@ -1044,12 +1030,6 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     {"ok": rc in (0, 1), "shell": shell, "diff": msg},
                 )
                 return
-            if shell == "powershell":
-                self._send_json(
-                    400,
-                    {"error": "PowerShell hook preview is not yet implemented"},
-                )
-                return
             rc, diff = shell_install(shell, uninstall=uninstall, dry_run=True)
             self._send_json(200 if rc == 0 else 400, {"ok": rc == 0, "shell": shell, "diff": diff})
             return
@@ -1070,12 +1050,6 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     200 if rc == 0 else 400,
                     {"ok": rc == 0, "shell": shell, "message": msg},
-                )
-                return
-            if shell == "powershell":
-                self._send_json(
-                    400,
-                    {"error": "PowerShell hook install is not yet implemented"},
                 )
                 return
             rc, msg = shell_install(shell, uninstall=uninstall, dry_run=False)

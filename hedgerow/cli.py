@@ -68,6 +68,12 @@ from hedgerow.daemon import (
     serve_daemon,
     shell_install,
 )
+from hedgerow.service import (
+    SERVICE_PLATFORMS,
+    service_install,
+    service_status,
+    service_uninstall,
+)
 
 _BUCKTHORN_COMMANDS = frozenset(
     {"proxy", "check", "diff", "env", "osv", "guard", "hook", "hf", "mcp"}
@@ -102,9 +108,10 @@ commands:
   ui            open the local web dashboard (loopback only, zero telemetry)
   status        show daemon, OSV snapshot, and config status
   doctor        verify proxy, Hayward detection, OSV snapshot, and environment
-  shell-hook    print zsh, bash, or fish functions to protect package installs
+  shell-hook    print zsh, bash, fish, or powershell functions to protect package installs
   shell-install install or remove the fenced hedgerow shell hook in a profile
   shell-status  check shell hook and agent integration status
+  service       install, uninstall, or inspect per-user daemon auto-start
   config        init, show, or set hedgerow.toml configuration
   log           show recent audit events from hedgerow run
 
@@ -622,7 +629,7 @@ def _cmd_doctor(argv: list[str]) -> int:
 
 def _cmd_shell_hook(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hedgerow shell-hook")
-    parser.add_argument("shell", choices=("zsh", "bash", "fish"))
+    parser.add_argument("shell", choices=("zsh", "bash", "fish", "powershell"))
     args = parser.parse_args(argv)
     print(render_shell_hook(args.shell), end="")
     return 0
@@ -630,7 +637,7 @@ def _cmd_shell_hook(argv: list[str]) -> int:
 
 def _cmd_shell_install(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hedgerow shell-install")
-    parser.add_argument("shell", choices=("zsh", "bash", "fish"))
+    parser.add_argument("shell", choices=("zsh", "bash", "fish", "powershell"))
     parser.add_argument("--uninstall", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--path", type=Path, default=None)
@@ -644,6 +651,48 @@ def _cmd_shell_install(argv: list[str]) -> int:
     stream = sys.stdout if rc == 0 else sys.stderr
     print(msg, end="" if msg.endswith("\n") else "\n", file=stream)
     return rc
+
+
+def _cmd_service(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow service")
+    sub = parser.add_subparsers(dest="action", required=True)
+    install_p = sub.add_parser("install", help="install per-user login auto-start")
+    install_p.add_argument("--platform", choices=("auto", *SERVICE_PLATFORMS), default="auto")
+    install_p.add_argument("--dry-run", action="store_true")
+    install_p.add_argument("--config", type=Path, default=None)
+    uninstall_p = sub.add_parser("uninstall", help="remove per-user login auto-start")
+    uninstall_p.add_argument("--platform", choices=("auto", *SERVICE_PLATFORMS), default="auto")
+    uninstall_p.add_argument("--dry-run", action="store_true")
+    status_p = sub.add_parser("status", help="show per-user login auto-start status")
+    status_p.add_argument("--platform", choices=("auto", *SERVICE_PLATFORMS), default="auto")
+    status_p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.action == "install":
+            rc, msg = service_install(
+                args.platform,
+                dry_run=args.dry_run,
+                config_path=args.config,
+            )
+            stream = sys.stdout if rc == 0 else sys.stderr
+            print(msg, end="" if msg.endswith("\n") else "\n", file=stream)
+            return rc
+        if args.action == "uninstall":
+            rc, msg = service_uninstall(args.platform, dry_run=args.dry_run)
+            stream = sys.stdout if rc == 0 else sys.stderr
+            print(msg, end="" if msg.endswith("\n") else "\n", file=stream)
+            return rc
+        data = service_status(args.platform)
+    except (ConfigError, OSError) as exc:
+        print(f"hedgerow service {args.action}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    state = "installed" if data["installed"] else "not installed"
+    print(f"{data['platform']}: {state} ({data['target']}) - {data['detail']}")
+    return 0
 
 
 def _cmd_shell_status(argv: list[str]) -> int:
@@ -1093,6 +1142,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_shell_install(rest)
     if head == "shell-status":
         return _cmd_shell_status(rest)
+    if head == "service":
+        return _cmd_service(rest)
     if head == "config":
         return _cmd_config(rest)
     if head == "log":
