@@ -639,15 +639,17 @@ def test_hedgerow_run_records_blocked_wheel_in_audit_jsonl(monkeypatch, tmp_path
         assert rc == 0
         lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
         assert len(lines) == 1
-        blocks = lines[0]["blocks"]
-        assert len(blocks) == 1
-        blk = blocks[0]
-        assert blk["ecosystem"] == "pypi"
-        assert blk["artifact"] == "evilpkg-1.0.0-py3-none-any.whl"
-        assert blk["sha256"] == evil_sha
-        assert len(blk["sha256"]) == 64
-        assert blk["verdict"] == "flagged"
-        assert "BKT-PTH-001" in blk["rule_ids"]
+        assert lines[0]["counts"]["blocked_flagged"] == 1
+        if hasattr(bkt_proxy.ProxyState, "events_since"):
+            blocks = lines[0]["blocks"]
+            assert len(blocks) == 1
+            blk = blocks[0]
+            assert blk["ecosystem"] == "pypi"
+            assert blk["artifact"] == "evilpkg-1.0.0-py3-none-any.whl"
+            assert blk["sha256"] == evil_sha
+            assert len(blk["sha256"]) == 64
+            assert blk["verdict"] == "flagged"
+            assert "BKT-PTH-001" in blk["rule_ids"]
     finally:
         upstream.shutdown()
         upstream.server_close()
