@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 - 2026-12-25
+
+- Requires Buckthorn 0.6.3 (loopback `/events` ring buffer, DNS-rebinding/CSRF/security-header hardening, unscanned `/hf/` attachment forcing, concurrency cap, and socket timeout).
+- Added CLI hooks for the macOS app: `pause`/`resume` with auto-resume on expiry, `shell-install` (fenced markers, symlink refusal, preserves existing file modes and CRLF), `shell-status --json`, `config set`, and sanitized `blocks` summaries in `audit.jsonl`.
+- Hardened CLI and daemon: `daemon_pause` verifies `X-Hedgerow-Proxy: active`, `_find_hook_block` fails safely on corrupted markers, `hedgerow allow` defaults to `config_dir()` with `0o600` perms inside `config_dir()`, `_HOOK_PROBE_PY` uses `O_NOFOLLOW` and loopback checks, and `hedgerow run`/`shell-hook` strip `PIP_EXTRA_INDEX_URL`, `UV_EXTRA_INDEX_URL`, `PIP_FIND_LINKS`, `UV_FIND_LINKS`, and `UV_INDEX` for wrapped commands.
+- Added the native Swift 6 + SwiftUI macOS menu bar app under `macos/` (`HedgerowCore`, `HedgerowApp`, `HedgerowCoreTests`, and `scripts/bundle_app.sh`).
+
 ## 0.1.1 - 2026-12-25
 
 - Requires Buckthorn 0.6.2, which serves PEP 658 `.whl.metadata` requests. With 0.1.0, `hedgerow run -- uv pip install ...` failed against real PyPI with HTTP 403.
