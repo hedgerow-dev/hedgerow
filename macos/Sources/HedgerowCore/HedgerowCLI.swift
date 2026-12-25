@@ -461,7 +461,7 @@ public actor HedgerowCLI {
         if let rawVersion, !rawVersion.isEmpty {
             version = rawVersion
         } else {
-            version = "0.1.2"
+            version = "0.1.3"
         }
         let res = try await run(executable: uv, arguments: ["tool", "install", "hedgerow==\(version)"], timeout: 180)
         if res.exitCode != 0 {
