@@ -36,7 +36,13 @@ from hedgerow.config import (
     write_private_json,
 )
 
-BYPASS_ENV_VARS = ("PIP_EXTRA_INDEX_URL", "UV_EXTRA_INDEX_URL")
+BYPASS_ENV_VARS = (
+    "PIP_EXTRA_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
+    "UV_FIND_LINKS",
+    "UV_INDEX",
+)
 _PROXY_ENV_KEYS = ("PIP_INDEX_URL", "UV_DEFAULT_INDEX", "npm_config_registry", "HF_ENDPOINT")
 
 
@@ -496,6 +502,8 @@ def render_shell_hook(shell: str) -> str:
             "      url=$(python3 - \"$state_file\" <<'PY'",
             "import json, os, sys, urllib.request",
             "try:",
+            "    if os.path.islink(sys.argv[1]):",
+            "        raise SystemExit(0)",
             "    d = json.load(open(sys.argv[1], encoding='utf-8'))",
             "    pid = int(d.get('pid', 0))",
             "    u = str(d.get('url', '')).rstrip('/')",
@@ -515,6 +523,7 @@ def render_shell_hook(shell: str) -> str:
             '    PIP_INDEX_URL="${url%/}/pypi/" \\',
             '    UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
             '    npm_config_registry="${url%/}/npm/" \\',
+            '    YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
             '    HF_ENDPOINT="${url%/}/hf" \\',
             '    HF_HUB_DISABLE_XET="1" \\',
             '    command "$tool" "$@"',
@@ -546,7 +555,9 @@ def render_shell_hook(shell: str) -> str:
             '        set -l state_file "$base_state/hedgerow/daemon.json"',
             '        if test -r "$state_file"; and command -q python3',
             '            set url (python3 -c "import json,os,sys,urllib.request; '
-            "d=json.load(open(sys.argv[1])); pid=int(d.get('pid',0)); "
+            "p=sys.argv[1]; "
+            "sys.exit(0) if os.path.islink(p) else None; "
+            "d=json.load(open(p)); pid=int(d.get('pid',0)); "
             "u=str(d.get('url','')).rstrip('/'); os.kill(pid,0); "
             "op=urllib.request.build_opener(urllib.request.ProxyHandler({})); "
             "r=op.open(u+'/healthz',timeout=0.4); "
@@ -556,7 +567,8 @@ def render_shell_hook(shell: str) -> str:
             '    if test -n "$url"',
             '        set -l clean (string trim -r -c / "$url")',
             '        env PIP_INDEX_URL="$clean/pypi/" UV_DEFAULT_INDEX="$clean/pypi/" '
-            'npm_config_registry="$clean/npm/" HF_ENDPOINT="$clean/hf" HF_HUB_DISABLE_XET=1 '
+            'npm_config_registry="$clean/npm/" YARN_NPM_REGISTRY_SERVER="$clean/npm/" '
+            'HF_ENDPOINT="$clean/hf" HF_HUB_DISABLE_XET=1 '
             "command $tool $rest",
             "    else",
             "        hedgerow run -- $tool $rest",

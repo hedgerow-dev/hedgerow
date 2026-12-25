@@ -76,6 +76,10 @@ def test_precedence_explicit_then_project_then_user(monkeypatch, tmp_path):
         ('[guard]\nfail_on = "urgent"\n', "fail_on"),
         ('[proxy]\nport = "8787"\n', "integer"),
         ("[proxy]\nport = true\n", "integer"),
+        (
+            '[proxy]\npypi_upstream = "https://user:pass@example.com/simple"\n',
+            "embedded credentials",
+        ),
     ],
 )
 def test_invalid_config_rejected(monkeypatch, tmp_path, toml_text, match):

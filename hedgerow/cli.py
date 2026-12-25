@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import importlib.metadata
 import json
 import os
@@ -47,7 +48,7 @@ from hedgerow.daemon import (
 )
 
 _BUCKTHORN_COMMANDS = frozenset(
-    {"proxy", "check", "diff", "env", "init", "osv", "guard", "hook", "hf", "mcp"}
+    {"proxy", "check", "diff", "env", "osv", "guard", "hook", "hf", "mcp"}
 )
 _HAYWARD_COMMANDS = frozenset({"scan", "hub", "verify", "receipt", "lock"})
 _SUMMARY_KEYS = (
@@ -68,6 +69,7 @@ Unified local proxy, package checker, and model load guard.
 
 commands:
   run         run a command with Buckthorn's proxy and Hayward's load guard
+  init        set up hedgerow.toml, Buckthorn CI/pre-commit, and optional Claude hook
   up          start the background localhost proxy daemon
   down        stop the background localhost proxy daemon
   status      show daemon, OSV snapshot, and config status
@@ -77,7 +79,7 @@ commands:
   log         show recent audit events from hedgerow run
 
 Buckthorn pass-through:
-  proxy, check, diff, env, init, osv, guard, hook, hf, mcp
+  proxy, check, diff, env, osv, guard, hook, hf, mcp
 
 Hayward pass-through:
   scan, hub, verify, receipt, lock
@@ -331,6 +333,7 @@ def _run(argv: list[str]) -> int:
 
             stack.callback(_stop_proxy)
             env.update(proxy_mod.proxy_env_vars(base_url))
+            env["YARN_NPM_REGISTRY_SERVER"] = f"{base_url.rstrip('/')}/npm/"
 
         try:
             proc = subprocess.run(cmd, env=env, shell=False)  # noqa: S603
@@ -539,6 +542,99 @@ def _cmd_log(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_init(argv: list[str]) -> int:
+    from buckthorn import init as bkt_init
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow init",
+        description=(
+            "Write hedgerow.toml and set up Buckthorn CI/pre-commit checks in a repository."
+        ),
+    )
+    parser.add_argument("root", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--branch", default=None, help="push branch for the CI workflow")
+    parser.add_argument(
+        "--claude-hook",
+        action="store_true",
+        help="also install Buckthorn's PreToolUse hook in .claude/settings.json",
+    )
+    parser.add_argument("--no-config", action="store_true", help="skip writing hedgerow.toml")
+    parser.add_argument("--dry-run", action="store_true", help="show changes without writing")
+    parser.add_argument("--force", action="store_true", help="replace differing files")
+    args = parser.parse_args(argv)
+
+    root = args.root
+    if not root.is_dir():
+        print(f"hedgerow init: {root}: not a folder", file=sys.stderr)
+        return 2
+
+    rc = 0
+    if not args.no_config:
+        cfg_path = root / "hedgerow.toml"
+        wanted = starter_config_toml()
+        if cfg_path.is_symlink():
+            print(f"hedgerow init: refusing symlink {cfg_path}", file=sys.stderr)
+            return 2
+        current: str | None = None
+        if cfg_path.exists():
+            try:
+                current = cfg_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                print(f"hedgerow init: {cfg_path}: {exc}", file=sys.stderr)
+                return 2
+        if current == wanted:
+            print("hedgerow.toml already set up")
+        elif current is not None and not args.force:
+            diff = "".join(
+                difflib.unified_diff(
+                    current.splitlines(keepends=True),
+                    wanted.splitlines(keepends=True),
+                    fromfile="a/hedgerow.toml",
+                    tofile="b/hedgerow.toml",
+                )
+            )
+            print(diff, end="")
+            print("hedgerow.toml differs from what init writes; --force replaces it")
+            rc = 1
+        elif args.dry_run:
+            old = current or ""
+            diff = "".join(
+                difflib.unified_diff(
+                    old.splitlines(keepends=True),
+                    wanted.splitlines(keepends=True),
+                    fromfile="a/hedgerow.toml",
+                    tofile="b/hedgerow.toml",
+                )
+            )
+            if diff:
+                print(diff, end="")
+            print("would write hedgerow.toml")
+        else:
+            try:
+                write_private_text(cfg_path, wanted, force=True, mode=0o644)
+            except (ConfigError, OSError) as exc:
+                print(f"hedgerow init: {exc}", file=sys.stderr)
+                return 2
+            print("wrote hedgerow.toml")
+
+    found, _skipped = bkt_init.find_lockfiles(root)
+    if found or args.claude_hook:
+        bkt_rc = bkt_init.run(
+            root,
+            force=args.force,
+            dry_run=args.dry_run,
+            branch=args.branch,
+            claude_hook=args.claude_hook,
+        )
+        rc = max(rc, bkt_rc)
+    else:
+        print("no lockfile found for CI workflow; add one and re-run hedgerow init")
+
+    if not args.dry_run and rc == 0:
+        print("tip: add 'eval \"$(hedgerow shell-hook zsh)\"' to your shell profile")
+    return rc
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else list(argv)
     if not args_list:
@@ -553,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if head == "run":
         return _run(rest)
+    if head == "init":
+        return _cmd_init(rest)
     if head == "up":
         return _cmd_up(rest)
     if head == "down":

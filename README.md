@@ -51,9 +51,18 @@ hedgerow log
 
 Config lookup order is `--config`, then `./hedgerow.toml`, then `$XDG_CONFIG_HOME/hedgerow/config.toml`. Audit logs record command basename, exit code, and scan counts only, never full arguments or environment values.
 
+## Repo onboarding
+
+```sh
+hedgerow init
+hedgerow init --claude-hook
+```
+
+Writes `hedgerow.toml` (mode `0644`, meant for git), sets up Buckthorn's GitHub Actions workflow and pre-commit hook when lockfiles are present, and optionally installs Buckthorn's Claude Code hook.
+
 ## Pass-through subcommands
 
-Buckthorn: `proxy`, `check`, `diff`, `env`, `init`, `osv`, `guard`, `hook`, `hf`, `mcp`.
+Buckthorn: `proxy`, `check`, `diff`, `env`, `osv`, `guard`, `hook`, `hf`, `mcp`.
 
 Hayward: `scan`, `hub`, `verify`, `receipt`, `lock`.
 

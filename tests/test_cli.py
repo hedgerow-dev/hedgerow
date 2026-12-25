@@ -369,3 +369,56 @@ def test_buckthorn_passthrough(capsys):
         except SystemExit as exc:
             rc = exc.code
         assert rc in (0, 1)
+
+
+def test_init_with_lockfile_idempotent_and_claude_hook(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    # Dry run writes nothing.
+    assert main(["init", str(repo), "--dry-run"]) == 0
+    assert not (repo / "hedgerow.toml").exists()
+    assert not (repo / ".github" / "workflows" / "buckthorn.yml").exists()
+
+    # First run writes hedgerow.toml (0644) and workflow.
+    capsys.readouterr()
+    assert main(["init", str(repo), "--claude-hook"]) == 0
+    cfg_file = repo / "hedgerow.toml"
+    assert cfg_file.is_file()
+    if os.name != "nt":
+        assert (cfg_file.stat().st_mode & 0o777) == 0o644
+    assert (repo / ".github" / "workflows" / "buckthorn.yml").is_file()
+    assert (repo / ".claude" / "settings.json").is_file()
+    out = capsys.readouterr().out
+    assert "wrote hedgerow.toml" in out
+    assert "shell-hook" in out
+
+    # Second run is idempotent.
+    assert main(["init", str(repo), "--claude-hook"]) == 0
+    assert "already set up" in capsys.readouterr().out
+
+    # Hand-edited hedgerow.toml returns conflict (1) without --force, succeeds with --force.
+    cfg_file.write_text('[proxy]\nmin_age = "1d"\n', encoding="utf-8")
+    assert main(["init", str(repo), "--no-config"]) == 0
+    assert main(["init", str(repo)]) == 1
+    assert main(["init", str(repo), "--force"]) == 0
+    assert 'min_age = "7d"' in cfg_file.read_text(encoding="utf-8")
+
+
+def test_init_without_lockfile_and_symlink_refusal(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main(["init", str(empty)]) == 0
+    assert (empty / "hedgerow.toml").is_file()
+    assert "no lockfile found" in capsys.readouterr().out
+
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    outside = tmp_path / "outside.toml"
+    outside.write_text("", encoding="utf-8")
+    (linked / "hedgerow.toml").symlink_to(outside)
+    assert main(["init", str(linked)]) == 2
+    assert "symlink" in capsys.readouterr().err

@@ -7,6 +7,7 @@ import os
 import stat
 import tempfile
 import tomllib
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -276,8 +277,11 @@ def _parse_proxy(raw: Any, base_dir: Path) -> ProxySettings:
     for key in ("pypi_upstream", "npm_upstream", "hf_upstream"):
         if key in raw:
             val = _expect_str(raw, key, "proxy").strip()
-            if not val.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlparse(val)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
                 raise ConfigError(f"[proxy].{key} must be an http:// or https:// URL")
+            if parsed.username or parsed.password:
+                raise ConfigError(f"[proxy].{key} must not contain embedded credentials")
             setattr(settings, key, val)
     return settings
 
@@ -384,16 +388,18 @@ def ensure_private_dir(path: Path) -> None:
         pass
 
 
-def write_private_text(path: Path, text: str, *, force: bool = True) -> None:
+def write_private_text(path: Path, text: str, *, force: bool = True, mode: int = 0o600) -> None:
     if path.is_symlink():
         raise ConfigError(f"refusing to write symlink: {path}")
     if path.exists() and not force:
         raise ConfigError(f"file already exists (pass --force to overwrite): {path}")
-    ensure_private_dir(path.parent)
+    ensure_private_dir(path.parent) if mode == 0o600 else path.parent.mkdir(
+        parents=True, exist_ok=True
+    )
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(tmp_path, 0o600)
+        os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp_path, path)
