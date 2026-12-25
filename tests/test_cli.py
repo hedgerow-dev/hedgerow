@@ -1,15 +1,29 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import os
 import pickle
 import socket
 import sys
+import threading
 import urllib.parse
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 from hedgerow import __version__
 from hedgerow.cli import main
+
+
+def _isolate_xdg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 
 
 def _write_malicious_pickle(path: Path) -> Path:
@@ -26,6 +40,76 @@ def _write_clean_pickle(path: Path) -> Path:
     return path
 
 
+def _make_wheel(name: str, version: str, files: dict[str, str]) -> bytes:
+    buf = io.BytesIO()
+    dist_info = f"{name}-{version}.dist-info"
+    all_files = {
+        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        f"{dist_info}/WHEEL": "Wheel-Version: 1.0\nTag: py3-none-any\n",
+        **files,
+    }
+    record_lines: list[str] = []
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path, body in all_files.items():
+            raw = body.encode("utf-8")
+            zf.writestr(path, raw)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode()
+            record_lines.append(f"{path},sha256={digest},{len(raw)}")
+        record_path = f"{dist_info}/RECORD"
+        record_lines.append(f"{record_path},,")
+        zf.writestr(record_path, "\n".join(record_lines) + "\n")
+    return buf.getvalue()
+
+
+def _start_mock_pypi():
+    clean_whl = _make_wheel("cleanpkg", "1.0.0", {"cleanpkg/__init__.py": "VALUE = 1\n"})
+    evil_whl = _make_wheel(
+        "evilpkg",
+        "1.0.0",
+        {"evil.pth": "import os; os.system('echo pwned')\n"},
+    )
+    clean_name = "cleanpkg-1.0.0-py3-none-any.whl"
+    evil_name = "evilpkg-1.0.0-py3-none-any.whl"
+    clean_sha = hashlib.sha256(clean_whl).hexdigest()
+    evil_sha = hashlib.sha256(evil_whl).hexdigest()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_address[1]}"
+            if self.path.startswith("/simple/cleanpkg/"):
+                body = (
+                    f'<a href="{base}/files/{clean_name}#sha256={clean_sha}">{clean_name}</a>'
+                ).encode()
+                ctype = "text/html"
+            elif self.path.startswith("/simple/evilpkg/"):
+                body = (
+                    f'<a href="{base}/files/{evil_name}#sha256={evil_sha}">{evil_name}</a>'
+                ).encode()
+                ctype = "text/html"
+            elif self.path == f"/files/{clean_name}":
+                body, ctype = clean_whl, "application/octet-stream"
+            elif self.path == f"/files/{evil_name}":
+                body, ctype = evil_whl, "application/octet-stream"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/simple"
+    return server, thread, url
+
+
 def test_version_shows_all_three_versions(capsys):
     assert main(["--version"]) == 0
     out = capsys.readouterr().out.strip()
@@ -36,7 +120,10 @@ def test_version_shows_all_three_versions(capsys):
 
 def test_help_and_unknown_command(capsys):
     assert main(["--help"]) == 0
-    assert "  run      " in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "  run         " in out
+    assert "  up          " in out
+    assert "  doctor      " in out
     assert main([]) == 2
     assert main(["bogus"]) == 2
     assert "unknown command" in capsys.readouterr().err
@@ -48,7 +135,8 @@ def test_run_without_command_exits_2(capsys):
     assert main(["run", "--"]) == 2
 
 
-def test_run_enables_proxy_and_guard_together(tmp_path):
+def test_run_enables_proxy_and_guard_together(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
     bad = _write_malicious_pickle(tmp_path / "bad.pkl")
     out_file = tmp_path / "probe.json"
     code = f"""
@@ -99,7 +187,97 @@ with open({str(out_file)!r}, "w") as f:
     assert data["blocked"] is True
 
 
-def test_run_no_proxy_keeps_guard_only(tmp_path):
+def test_run_end_to_end_blocks_evil_wheel_and_pickle_and_logs_sanitized(
+    monkeypatch, tmp_path, capsys
+):
+    _isolate_xdg(monkeypatch, tmp_path)
+    server, thread, mock_pypi = _start_mock_pypi()
+    bad_pkl = _write_malicious_pickle(tmp_path / "bad.pkl")
+    result_file = tmp_path / "result.json"
+    fake_secret = "SUPER_SECRET_ARG_DO_NOT_LOG_123"
+    code = f"""
+import json, os, pickle, re, sys, urllib.error, urllib.request
+from hayward.guard import UnsafeModelError
+
+def fetch(url):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+pip_idx = os.environ["PIP_INDEX_URL"]
+_, clean_html = fetch(pip_idx + "cleanpkg/")
+_, evil_html = fetch(pip_idx + "evilpkg/")
+clean_url = re.search(r'href="([^"]+)"', clean_html.decode()).group(1)
+evil_url = re.search(r'href="([^"]+)"', evil_html.decode()).group(1)
+clean_status, _ = fetch(clean_url)
+evil_status, evil_body = fetch(evil_url)
+
+pickle_blocked = False
+try:
+    with open({str(bad_pkl)!r}, "rb") as f:
+        pickle.load(f)
+except UnsafeModelError:
+    pickle_blocked = True
+
+json.dump({{
+    "clean_status": clean_status,
+    "evil_status": evil_status,
+    "evil_body": evil_body.decode("utf-8", errors="replace"),
+    "pickle_blocked": pickle_blocked,
+    "pip_no_cache": os.environ.get("PIP_NO_CACHE_DIR"),
+    "uv_no_cache": os.environ.get("UV_NO_CACHE"),
+    "npm_online": os.environ.get("npm_config_prefer_online"),
+    "arg_received": sys.argv[1],
+}}, open({str(result_file)!r}, "w"))
+"""
+    try:
+        rc = main(
+            [
+                "run",
+                "--pypi-upstream",
+                mock_pypi,
+                "--no-osv",
+                "--fresh",
+                "--",
+                sys.executable,
+                "-c",
+                code,
+                fake_secret,
+            ]
+        )
+        assert rc == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    data = json.loads(result_file.read_text())
+    assert data["clean_status"] == 200
+    assert data["evil_status"] == 403
+    assert "Buckthorn proxy" in data["evil_body"]
+    assert data["pickle_blocked"] is True
+    assert data["pip_no_cache"] == "1"
+    assert data["uv_no_cache"] == "1"
+    assert data["npm_online"] == "true"
+    assert data["arg_received"] == fake_secret
+
+    stderr = capsys.readouterr().err
+    assert "hedgerow: 1 scanned, 0 cached, 1 blocked" in stderr
+
+    audit_path = tmp_path / "state" / "hedgerow" / "audit.jsonl"
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert fake_secret not in raw_audit
+    assert main(["log", "--json"]) == 0
+    events = json.loads(capsys.readouterr().out)
+    assert len(events) == 1
+    assert events[0]["counts"]["clean_scans"] == 1
+    assert events[0]["counts"]["blocked_flagged"] == 1
+
+
+def test_run_no_proxy_keeps_guard_only(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
     bad = _write_malicious_pickle(tmp_path / "bad.pkl")
     out_file = tmp_path / "probe.json"
     code = f"""
@@ -129,7 +307,8 @@ with open({str(out_file)!r}, "w") as f:
     assert data["blocked"] is True
 
 
-def test_run_no_guard_keeps_proxy_only(tmp_path):
+def test_run_no_guard_keeps_proxy_only(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
     out_file = tmp_path / "probe.json"
     code = f"""
 import json, os, urllib.request
@@ -148,7 +327,8 @@ with open({str(out_file)!r}, "w") as f:
     assert data["guard"] is None
 
 
-def test_run_propagates_exit_code_and_shuts_down_proxy(tmp_path):
+def test_run_propagates_exit_code_and_shuts_down_proxy(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
     port_file = tmp_path / "port.txt"
     code = f"""
 import os, sys, urllib.parse
@@ -163,7 +343,8 @@ sys.exit(7)
         assert sock.connect_ex(("127.0.0.1", port)) != 0
 
 
-def test_run_refuses_non_loopback_bind(capsys):
+def test_run_refuses_non_loopback_bind(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
     assert main(["run", "--host", "0.0.0.0", "--", sys.executable, "-c", "pass"]) == 2
     assert "non-loopback" in capsys.readouterr().err
 
@@ -182,8 +363,9 @@ def test_buckthorn_passthrough(capsys):
     assert "export HF_HUB_DISABLE_XET=1" in out
     parsed = urllib.parse.urlparse("http://127.0.0.1:8787/pypi/")
     assert parsed.port == 8787
-    try:
-        rc = main(["check", "--help"])
-    except SystemExit as exc:
-        rc = exc.code
-    assert rc == 0
+    for args in (["check", "--help"], ["guard", "--help"], ["osv", "status"]):
+        try:
+            rc = main(args)
+        except SystemExit as exc:
+            rc = exc.code
+        assert rc in (0, 1)

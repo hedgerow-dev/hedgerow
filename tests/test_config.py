@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from hedgerow.cli import main
+from hedgerow.config import (
+    ConfigError,
+    append_audit_event,
+    load_config,
+    read_audit_events,
+    starter_config_toml,
+)
+
+
+def _isolate_xdg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
+def test_defaults_with_empty_xdg(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
+    cfg = load_config(cwd=tmp_path)
+    assert cfg.source is None
+    assert cfg.proxy.enabled is True
+    assert cfg.proxy.host == "127.0.0.1"
+    assert cfg.proxy.port == 8787
+    assert cfg.guard.enabled is True
+    assert cfg.guard.vet_remote_code is True
+    assert cfg.proxy.effective_cache_dir() == tmp_path / "cache" / "hedgerow" / "proxy"
+    assert cfg.effective_audit_log() == tmp_path / "state" / "hedgerow" / "audit.jsonl"
+
+
+def test_precedence_explicit_then_project_then_user(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
+    user_dir = tmp_path / "cfg" / "hedgerow"
+    user_dir.mkdir(parents=True)
+    (user_dir / "config.toml").write_text('[proxy]\nmin_age = "3d"\n', encoding="utf-8")
+
+    cfg_user = load_config(cwd=tmp_path)
+    assert cfg_user.proxy.min_age == "3d"
+    assert cfg_user.source == (user_dir / "config.toml").resolve()
+
+    proj = tmp_path / "hedgerow.toml"
+    proj.write_text(
+        '[proxy]\nmin_age = "7d"\nallowlist = "allow.json"\n[guard]\nmode = "warn"\n',
+        encoding="utf-8",
+    )
+    cfg_proj = load_config(cwd=tmp_path)
+    assert cfg_proj.proxy.min_age == "7d"
+    assert cfg_proj.proxy.allowlist == (tmp_path / "allow.json").resolve()
+    assert cfg_proj.guard.mode == "warn"
+    assert cfg_proj.source == proj.resolve()
+
+    explicit = tmp_path / "custom.toml"
+    explicit.write_text('[proxy]\nmin_age = "48h"\ncache_enabled = false\n', encoding="utf-8")
+    cfg_exp = load_config(explicit_path=explicit, cwd=tmp_path)
+    assert cfg_exp.proxy.min_age == "48h"
+    assert cfg_exp.proxy.effective_cache_dir() is None
+    assert cfg_exp.source == explicit.resolve()
+
+
+@pytest.mark.parametrize(
+    "toml_text,match",
+    [
+        ("[unknown]\nfoo = 1\n", "unknown section"),
+        ("[proxy]\nbogus = true\n", "unknown key"),
+        ("[guard]\nbogus = true\n", "unknown key"),
+        ('[proxy]\nmin_age = "yesterday"\n', "min_age"),
+        ('[proxy]\nmax_bytes = "0"\n', "max_bytes"),
+        ('[guard]\nmode = "allow"\n', "mode"),
+        ('[guard]\nfail_on = "urgent"\n', "fail_on"),
+        ('[proxy]\nport = "8787"\n', "integer"),
+        ("[proxy]\nport = true\n", "integer"),
+    ],
+)
+def test_invalid_config_rejected(monkeypatch, tmp_path, toml_text, match):
+    _isolate_xdg(monkeypatch, tmp_path)
+    cfg_path = tmp_path / "bad.toml"
+    cfg_path.write_text(toml_text, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_config(explicit_path=cfg_path)
+
+
+def test_config_init_and_show_and_symlink_refusal(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    assert main(["config", "init"]) == 0
+    target = tmp_path / "cfg" / "hedgerow" / "config.toml"
+    assert target.read_text(encoding="utf-8") == starter_config_toml()
+    assert load_config(cwd=tmp_path).proxy.min_age == "7d"
+
+    # Without --force, refuses overwrite.
+    assert main(["config", "init"]) == 2
+    assert main(["config", "init", "--force"]) == 0
+
+    capsys.readouterr()
+    assert main(["config", "show", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["proxy"]["min_age"] == "7d"
+
+    # Symlink target refused.
+    outside = tmp_path / "outside.toml"
+    outside.write_text("", encoding="utf-8")
+    link = tmp_path / "link.toml"
+    link.symlink_to(outside)
+    assert main(["config", "init", "--path", str(link), "--force"]) == 2
+    with pytest.raises(ConfigError, match="symlink"):
+        load_config(explicit_path=link)
+
+
+def test_audit_log_private_perms_and_tail(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
+    log_path = tmp_path / "state" / "hedgerow" / "audit.jsonl"
+    for i in range(5):
+        append_audit_event(log_path, {"event": "run", "seq": i})
+    if os.name != "nt":
+        assert (log_path.stat().st_mode & 0o777) == 0o600
+    assert [e["seq"] for e in read_audit_events(log_path, limit=2)] == [3, 4]

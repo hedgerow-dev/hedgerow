@@ -1,8 +1,9 @@
 """Unified CLI wrapping Buckthorn and Hayward.
 
 hedgerow run [flags] -- <command...>
-hedgerow proxy | check | diff | env | init ...
-hedgerow scan | hub ...
+hedgerow up | down | status | doctor | shell-hook | config | log
+hedgerow proxy | check | diff | env | init | osv | guard | hook | hf | mcp ...
+hedgerow scan | hub | verify | receipt | lock ...
 """
 
 from __future__ import annotations
@@ -10,32 +11,76 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib.metadata
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from hedgerow import __version__
+from hedgerow.config import (
+    FAIL_ON_CHOICES,
+    MODE_CHOICES,
+    ConfigError,
+    HedgerowConfig,
+    append_audit_event,
+    config_dir,
+    load_config,
+    read_audit_events,
+    starter_config_toml,
+    state_dir,
+    write_private_text,
+)
+from hedgerow.daemon import (
+    BYPASS_ENV_VARS,
+    build_proxy_config,
+    collect_status,
+    daemon_down,
+    daemon_up,
+    render_shell_hook,
+    run_doctor,
+    serve_daemon,
+)
 
-_BUCKTHORN_COMMANDS = frozenset({"proxy", "check", "diff", "env", "init"})
-_HAYWARD_COMMANDS = frozenset({"scan", "hub"})
-_FAIL_ON_CHOICES = ("critical", "high", "medium", "low", "info", "never")
+_BUCKTHORN_COMMANDS = frozenset(
+    {"proxy", "check", "diff", "env", "init", "osv", "guard", "hook", "hf", "mcp"}
+)
+_HAYWARD_COMMANDS = frozenset({"scan", "hub", "verify", "receipt", "lock"})
+_SUMMARY_KEYS = (
+    "clean_scans",
+    "clean_cache_hits",
+    "disk_cache_hits",
+    "blocked_flagged",
+    "blocked_not_verified",
+    "blocked_osv",
+    "blocked_size_cap",
+    "blocked_disallowed_url",
+    "filtered_min_age",
+)
 
 _USAGE = """usage: hedgerow [-h] [-V] <command> [args...]
 
 Unified local proxy, package checker, and model load guard.
 
 commands:
-  run      run a command with Buckthorn's localhost proxy and Hayward's load guard
-  proxy    run or manage Buckthorn's localhost proxy
-  check    check a lockfile or MCP config (Buckthorn)
-  diff     compare two releases or lockfiles (Buckthorn)
-  env      scan installed packages and IDE extensions (Buckthorn)
-  init     set up Buckthorn checks in a repository
-  scan     scan model files or folders (Hayward)
-  hub      scan a Hugging Face repo (Hayward)
+  run         run a command with Buckthorn's proxy and Hayward's load guard
+  up          start the background localhost proxy daemon
+  down        stop the background localhost proxy daemon
+  status      show daemon, OSV snapshot, and config status
+  doctor      verify proxy, Hayward detection, OSV snapshot, and environment
+  shell-hook  print zsh, bash, or fish functions to protect package installs
+  config      init or show hedgerow.toml configuration
+  log         show recent audit events from hedgerow run
+
+Buckthorn pass-through:
+  proxy, check, diff, env, init, osv, guard, hook, hf, mcp
+
+Hayward pass-through:
+  scan, hub, verify, receipt, lock
 
 options:
   -h, --help     show this help message and exit
@@ -68,6 +113,25 @@ def _version_line() -> str:
     return f"hedgerow {__version__} (buckthorn {bkt}, hayward {hw})"
 
 
+def _format_summary(stats: dict[str, Any]) -> str | None:
+    scans = int(stats.get("clean_scans", 0))
+    cached = int(stats.get("clean_cache_hits", 0)) + int(stats.get("disk_cache_hits", 0))
+    blocked = (
+        int(stats.get("blocked_flagged", 0))
+        + int(stats.get("blocked_not_verified", 0))
+        + int(stats.get("blocked_osv", 0))
+        + int(stats.get("blocked_size_cap", 0))
+        + int(stats.get("blocked_disallowed_url", 0))
+    )
+    held = int(stats.get("filtered_min_age", 0))
+    if not (scans or cached or blocked or held):
+        return None
+    parts = [f"{scans} scanned", f"{cached} cached", f"{blocked} blocked"]
+    if held:
+        parts.append(f"{held} held (min-age)")
+    return "hedgerow: " + ", ".join(parts)
+
+
 def _run(argv: list[str]) -> int:
     from buckthorn import cli as bkt_cli
     from buckthorn import lock, osv
@@ -79,8 +143,9 @@ def _run(argv: list[str]) -> int:
             "Run a command with Buckthorn's localhost proxy and Hayward's load guard active."
         ),
     )
+    parser.add_argument("--config", type=Path, default=None, help="path to hedgerow.toml")
     parser.add_argument("--no-proxy", action="store_true", help="disable the localhost proxy")
-    parser.add_argument("--host", default="127.0.0.1", help="loopback bind host")
+    parser.add_argument("--host", default=None, help="loopback bind host (default: 127.0.0.1)")
     parser.add_argument(
         "--allow-non-loopback",
         action="store_true",
@@ -89,9 +154,10 @@ def _run(argv: list[str]) -> int:
     parser.add_argument(
         "--min-age",
         metavar="AGE",
+        default=None,
         help=(
             f"hold back PyPI or npm releases younger than AGE (90m, 48h, 7d); "
-            f"defaults to ${lock.MIN_AGE_ENV} if set"
+            f"defaults to config or ${lock.MIN_AGE_ENV}"
         ),
     )
     osv_group = parser.add_mutually_exclusive_group()
@@ -100,7 +166,8 @@ def _run(argv: list[str]) -> int:
         dest="osv",
         action="store_const",
         const=True,
-        help=f"check the offline OSV malware snapshot (default: ${osv.ENABLE_ENV})",
+        default=None,
+        help=f"check the offline OSV malware snapshot (default: config or ${osv.ENABLE_ENV})",
     )
     osv_group.add_argument(
         "--no-osv",
@@ -111,13 +178,27 @@ def _run(argv: list[str]) -> int:
     )
     parser.add_argument("--allowlist", type=Path, default=None, help="Buckthorn allowlist JSON")
     parser.add_argument("--cache-dir", type=Path, default=None, help="clean artifact cache folder")
-    parser.add_argument("--cache-max-bytes", default="512M", help="max clean cache size")
-    parser.add_argument("--max-bytes", default="50M", help="max buffered scan size")
+    parser.add_argument("--no-cache", action="store_true", help="disable the clean artifact cache")
+    parser.add_argument("--cache-max-bytes", default=None, help="max clean cache size")
+    parser.add_argument("--max-bytes", default=None, help="max buffered scan size")
+    parser.add_argument("--pypi-upstream", default=None, help="custom PyPI Simple index URL")
+    parser.add_argument("--npm-upstream", default=None, help="custom npm registry URL")
+    parser.add_argument("--hf-upstream", default=None, help="custom Hugging Face Hub URL")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="bypass local pip, uv, and npm caches so installs pass through the proxy",
+    )
+    parser.add_argument("--quiet", action="store_true", help="suppress summary and warnings")
+    parser.add_argument("--audit-log", type=Path, default=None, help="override audit.jsonl path")
+    parser.add_argument("--no-audit-log", action="store_true", help="do not write audit events")
 
     parser.add_argument("--no-guard", action="store_true", help="disable hayward.guard")
-    parser.add_argument("--mode", choices=("block", "warn"), default="block")
-    parser.add_argument("--fail-on", choices=_FAIL_ON_CHOICES, default="high")
-    parser.add_argument("--strict", action="store_true", help="refuse unvouched loads")
+    parser.add_argument("--mode", choices=MODE_CHOICES, default=None)
+    parser.add_argument("--fail-on", choices=FAIL_ON_CHOICES, default=None)
+    parser.add_argument(
+        "--strict", action="store_true", default=None, help="refuse unvouched loads"
+    )
     parser.add_argument(
         "--no-vet-remote-code",
         action="store_true",
@@ -141,54 +222,102 @@ def _run(argv: list[str]) -> int:
         print("hedgerow run: missing command after --", file=sys.stderr)
         return 2
 
-    env = os.environ.copy()
-    if not args.no_guard:
-        env["HAYWARD_GUARD"] = "on"
-        env["HAYWARD_GUARD_MODE"] = args.mode
-        env["HAYWARD_GUARD_FAIL_ON"] = args.fail_on
-        env["HAYWARD_GUARD_STRICT"] = "1" if args.strict else "0"
-        env["HAYWARD_GUARD_VET_REMOTE_CODE"] = "0" if args.no_vet_remote_code else "1"
-        env["HAYWARD_GUARD_REMOTE_CODE"] = ",".join(args.remote_code)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"hedgerow run: {exc}", file=sys.stderr)
+        return 2
 
+    proxy_enabled = cfg.proxy.enabled and not args.no_proxy
+    guard_enabled = cfg.guard.enabled and not args.no_guard
+    if args.host is not None:
+        cfg.proxy.host = args.host
+    if args.allow_non_loopback:
+        cfg.proxy.allow_non_loopback = True
+    if args.min_age is not None:
+        cfg.proxy.min_age = args.min_age
+    elif not cfg.proxy.min_age and os.environ.get(lock.MIN_AGE_ENV, "").strip():
+        cfg.proxy.min_age = os.environ[lock.MIN_AGE_ENV].strip()
+    if args.osv is not None:
+        cfg.proxy.osv = args.osv
+    if args.allowlist is not None:
+        cfg.proxy.allowlist = args.allowlist
+    if args.no_cache:
+        cfg.proxy.cache_enabled = False
+    elif args.cache_dir is not None:
+        cfg.proxy.cache_dir = args.cache_dir
+    if args.cache_max_bytes is not None:
+        cfg.proxy.cache_max_bytes = args.cache_max_bytes
+    if args.max_bytes is not None:
+        cfg.proxy.max_bytes = args.max_bytes
+    if args.pypi_upstream is not None:
+        cfg.proxy.pypi_upstream = args.pypi_upstream
+    if args.npm_upstream is not None:
+        cfg.proxy.npm_upstream = args.npm_upstream
+    if args.hf_upstream is not None:
+        cfg.proxy.hf_upstream = args.hf_upstream
+
+    if args.mode is not None:
+        cfg.guard.mode = args.mode
+    if args.fail_on is not None:
+        cfg.guard.fail_on = args.fail_on
+    if args.strict is True:
+        cfg.guard.strict = True
+    if args.no_vet_remote_code:
+        cfg.guard.vet_remote_code = False
+    if args.remote_code:
+        cfg.guard.remote_code = [*cfg.guard.remote_code, *args.remote_code]
+
+    if args.no_audit_log:
+        cfg.audit_enabled = False
+    elif args.audit_log is not None:
+        cfg.audit_enabled = True
+        cfg.audit_log = args.audit_log
+
+    env = os.environ.copy()
+    if proxy_enabled and not args.quiet:
+        bypasses = [k for k in BYPASS_ENV_VARS if env.get(k, "").strip()]
+        if bypasses:
+            print(
+                f"hedgerow: warning: {', '.join(bypasses)} set; extra indexes bypass the proxy",
+                file=sys.stderr,
+            )
+
+    if args.fresh:
+        env["PIP_NO_CACHE_DIR"] = "1"
+        env["UV_NO_CACHE"] = "1"
+        env["npm_config_prefer_online"] = "true"
+
+    if guard_enabled:
+        env["HAYWARD_GUARD"] = "on"
+        env["HAYWARD_GUARD_MODE"] = cfg.guard.mode
+        env["HAYWARD_GUARD_FAIL_ON"] = cfg.guard.fail_on
+        env["HAYWARD_GUARD_STRICT"] = "1" if cfg.guard.strict else "0"
+        env["HAYWARD_GUARD_VET_REMOTE_CODE"] = "1" if cfg.guard.vet_remote_code else "0"
+        env["HAYWARD_GUARD_REMOTE_CODE"] = ",".join(cfg.guard.remote_code)
+
+    proxy_state = None
+    snapshot: dict[str, Any] = {}
+    exit_code = 2
     with contextlib.ExitStack() as stack:
-        if not args.no_guard:
+        if guard_enabled:
             tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="hedgerow-run-"))
             (Path(tmp_dir) / "sitecustomize.py").write_text(_SITECUSTOMIZE_CODE, encoding="utf-8")
             existing = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{tmp_dir}{os.pathsep}{existing}" if existing else tmp_dir
 
-        if not args.no_proxy:
+        if proxy_enabled:
             try:
-                max_bytes = proxy_mod.parse_byte_size(args.max_bytes)
-                cache_max_bytes = proxy_mod.parse_byte_size(args.cache_max_bytes)
-                min_age_s = int(bkt_cli._min_age(args.min_age)[0])
-                allow, ack = (
-                    bkt_cli._load_allowlist_file(args.allowlist) if args.allowlist else ([], [])
-                )
-            except (ValueError, bkt_cli.InputError) as exc:
-                print(f"hedgerow run: {exc}", file=sys.stderr)
-                return 2
-
-            try:
-                osv_state = stack.enter_context(osv.consult(args.osv))
+                osv_state = stack.enter_context(osv.consult(cfg.proxy.osv))
                 snap = osv_state.snapshot if osv_state.status == "ok" else None
-                config = proxy_mod.ProxyConfig(
-                    max_bytes=max_bytes,
-                    cache_dir=args.cache_dir,
-                    cache_max_bytes=cache_max_bytes,
-                    min_age_seconds=min_age_s,
-                    enable_hayward=True,
-                    osv_snapshot=snap,
-                    allow_entries=allow,
-                    ack_entries=ack,
-                )
-                server, _state, base_url = proxy_mod.start_server(
-                    config,
-                    host=args.host,
+                proxy_cfg = build_proxy_config(cfg, snap)
+                server, proxy_state, base_url = proxy_mod.start_server(
+                    proxy_cfg,
+                    host=cfg.proxy.host,
                     port=0,
-                    allow_non_loopback=args.allow_non_loopback,
+                    allow_non_loopback=cfg.proxy.allow_non_loopback,
                 )
-            except (ValueError, osv.SnapshotError) as exc:
+            except (ValueError, bkt_cli.InputError, osv.SnapshotError) as exc:
                 print(f"hedgerow run: {exc}", file=sys.stderr)
                 return 2
 
@@ -205,10 +334,209 @@ def _run(argv: list[str]) -> int:
 
         try:
             proc = subprocess.run(cmd, env=env, shell=False)  # noqa: S603
-            return proc.returncode
+            exit_code = proc.returncode
         except OSError as exc:
             print(f"hedgerow run: could not execute {cmd[0]}: {exc}", file=sys.stderr)
+            exit_code = 2
+        finally:
+            if proxy_state is not None:
+                snapshot = proxy_state.health_snapshot()
+
+    if not args.quiet and snapshot:
+        summary = _format_summary(snapshot)
+        if summary:
+            print(summary, file=sys.stderr)
+
+    audit_path = cfg.effective_audit_log()
+    if audit_path is not None:
+        counts = {k: int(snapshot.get(k, 0)) for k in _SUMMARY_KEYS} if snapshot else {}
+        with contextlib.suppress(OSError, ConfigError):
+            append_audit_event(
+                audit_path,
+                {
+                    "ts": datetime.now(UTC).isoformat(),
+                    "event": "run",
+                    "cmd": Path(cmd[0]).name,
+                    "exit_code": exit_code,
+                    "proxy_enabled": proxy_enabled,
+                    "guard_enabled": guard_enabled,
+                    "counts": counts,
+                },
+            )
+
+    return exit_code
+
+
+def _cmd_up(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow up")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--allow-non-loopback", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"hedgerow up: {exc}", file=sys.stderr)
+        return 2
+    rc, msg = daemon_up(
+        cfg,
+        host=args.host,
+        port=args.port,
+        explicit_config=args.config,
+        allow_non_loopback=args.allow_non_loopback,
+    )
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(msg, file=stream)
+    return rc
+
+
+def _cmd_down(argv: list[str]) -> int:
+    argparse.ArgumentParser(prog="hedgerow down").parse_args(argv)
+    rc, msg = daemon_down()
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(msg, file=stream)
+    return rc
+
+
+def _cmd_serve(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow _serve")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--allow-non-loopback", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"hedgerow _serve: {exc}", file=sys.stderr)
+        return 2
+    if args.allow_non_loopback:
+        cfg.proxy.allow_non_loopback = True
+    return serve_daemon(cfg, host=args.host, port=args.port)
+
+
+def _cmd_status(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow status")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"hedgerow status: {exc}", file=sys.stderr)
+        return 2
+    data = collect_status(cfg)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    daemon = data["daemon"]
+    daemon_line = (
+        f"running at {daemon['url']} (pid {daemon['pid']})" if daemon["running"] else "stopped"
+    )
+    print(f"hedgerow {data['version']} (buckthorn {data['buckthorn']}, hayward {data['hayward']})")
+    print(f"daemon: {daemon_line}")
+    print(f"config: {data['config_source'] or 'built-in defaults'}")
+    print(f"osv: {data['osv']['status']}")
+    if data["bypass_env"]:
+        print(f"warning: bypass env set: {', '.join(data['bypass_env'])}")
+    print(f"recent blocks (last 50 runs): {data['recent_blocks']}")
+    return 0
+
+
+def _cmd_doctor(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow doctor")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    cfg: HedgerowConfig | None = None
+    cfg_err: str | None = None
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        cfg_err = str(exc)
+    rc, checks = run_doctor(cfg, config_error=cfg_err)
+    if args.json:
+        print(json.dumps({"ok": rc == 0, "checks": checks}, indent=2))
+        return rc
+    for chk in checks:
+        print(f"[{chk['status'].upper():4}] {chk['name']}: {chk['detail']}")
+    return rc
+
+
+def _cmd_shell_hook(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow shell-hook")
+    parser.add_argument("shell", choices=("zsh", "bash", "fish"))
+    args = parser.parse_args(argv)
+    print(render_shell_hook(args.shell), end="")
+    return 0
+
+
+def _cmd_config(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow config")
+    sub = parser.add_subparsers(dest="action", required=True)
+    init_p = sub.add_parser("init", help="write a starter config file")
+    init_p.add_argument("--path", type=Path, default=None)
+    init_p.add_argument("--force", action="store_true")
+    show_p = sub.add_parser("show", help="print the resolved configuration")
+    show_p.add_argument("--config", type=Path, default=None)
+    show_p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.action == "init":
+        target = args.path.expanduser() if args.path else config_dir() / "config.toml"
+        try:
+            write_private_text(target, starter_config_toml(), force=args.force)
+        except (ConfigError, OSError) as exc:
+            print(f"hedgerow config init: {exc}", file=sys.stderr)
             return 2
+        print(f"wrote {target}")
+        return 0
+
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"hedgerow config show: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(cfg.to_dict(), indent=2))
+    else:
+        print(json.dumps(cfg.to_dict(), indent=2))
+    return 0
+
+
+def _cmd_log(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow log")
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--path", type=Path, default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    target = args.path.expanduser() if args.path else state_dir() / "audit.jsonl"
+    try:
+        events = read_audit_events(target, limit=args.limit)
+    except ConfigError as exc:
+        print(f"hedgerow log: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(events, indent=2))
+        return 0
+    if not events:
+        print("no audit events yet")
+        return 0
+    for ev in events:
+        counts = ev.get("counts") or {}
+        blocked = (
+            int(counts.get("blocked_flagged", 0))
+            + int(counts.get("blocked_not_verified", 0))
+            + int(counts.get("blocked_osv", 0))
+            + int(counts.get("blocked_size_cap", 0))
+            + int(counts.get("blocked_disallowed_url", 0))
+        )
+        print(
+            f"{ev.get('ts', '')}  cmd={ev.get('cmd', '?')}  exit={ev.get('exit_code', '?')}  "
+            f"scanned={counts.get('clean_scans', 0)}  blocked={blocked}"
+        )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -225,6 +553,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if head == "run":
         return _run(rest)
+    if head == "up":
+        return _cmd_up(rest)
+    if head == "down":
+        return _cmd_down(rest)
+    if head == "status":
+        return _cmd_status(rest)
+    if head == "doctor":
+        return _cmd_doctor(rest)
+    if head == "shell-hook":
+        return _cmd_shell_hook(rest)
+    if head == "config":
+        return _cmd_config(rest)
+    if head == "log":
+        return _cmd_log(rest)
+    if head == "_serve":
+        return _cmd_serve(rest)
     if head in _BUCKTHORN_COMMANDS:
         from buckthorn.cli import main as buckthorn_main
 

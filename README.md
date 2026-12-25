@@ -19,23 +19,47 @@ hedgerow run -- python train.py
 
 Flagged, unverified, and known-malware downloads get HTTP 403 before bytes hit disk. Unsafe `pickle.load`, `torch.load`, `joblib.load`, and `numpy.load(allow_pickle=True)` calls are refused before code runs.
 
-Pass `--no-proxy`, `--no-guard`, or `--no-vet-remote-code` to turn off one layer.
+Pass `--fresh` to bypass local `pip`, `uv`, and `npm` caches, or `--no-proxy`, `--no-guard`, or `--no-vet-remote-code` to turn off one layer.
 
-## Subcommands
-
-`hedgerow proxy`, `hedgerow check`, `hedgerow diff`, `hedgerow env`, and `hedgerow init` pass through to Buckthorn.
-
-`hedgerow scan` and `hedgerow hub` pass through to Hayward.
+## Always-on local daemon and shell hook
 
 ```sh
-hedgerow proxy
-hedgerow check uv.lock
-hedgerow scan ./models
+hedgerow up
+hedgerow status
+hedgerow doctor
+hedgerow down
 ```
+
+To route interactive `pip`, `uv`, `npm`, `pnpm`, `yarn`, and `npx` calls through the daemon (falling back to `hedgerow run` when stopped):
+
+```sh
+eval "$(hedgerow shell-hook zsh)"   # or bash
+hedgerow shell-hook fish | source   # fish
+```
+
+Set `HEDGEROW_BYPASS=1` for a single command if you need to skip the wrapper.
+
+## Config and audit log
+
+Create a starter config at `$XDG_CONFIG_HOME/hedgerow/config.toml` (or pass `--path ./hedgerow.toml`):
+
+```sh
+hedgerow config init
+hedgerow config show
+hedgerow log
+```
+
+Config lookup order is `--config`, then `./hedgerow.toml`, then `$XDG_CONFIG_HOME/hedgerow/config.toml`. Audit logs record command basename, exit code, and scan counts only, never full arguments or environment values.
+
+## Pass-through subcommands
+
+Buckthorn: `proxy`, `check`, `diff`, `env`, `init`, `osv`, `guard`, `hook`, `hf`, `mcp`.
+
+Hayward: `scan`, `hub`, `verify`, `receipt`, `lock`.
 
 ## Limits
 
-Already-cached packages in `pip`, `uv`, `npm`, or `HF_HOME` skip the proxy. Direct git or tarball URLs also skip index-URL rewriting, so pair `hedgerow run` with `hedgerow check` in CI. Static checks cover install, start-up, and import code; they are not a sandbox.
+Already-cached packages in `pip`, `uv`, `npm`, or `HF_HOME` skip the proxy unless you pass `--fresh`. Direct git or tarball URLs also skip index-URL rewriting, so pair `hedgerow run` with `hedgerow check` in CI. Static checks cover install, start-up, and import code; they are not a sandbox.
 
 ## License
 
