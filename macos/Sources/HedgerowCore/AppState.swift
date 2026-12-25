@@ -948,8 +948,12 @@ public final class AppState {
     }
 
     static func csvCell(_ value: String) -> String {
+        let triggers: Set<Character> = ["=", "+", "-", "@", "\t", "\r", "\n"]
         var safe = value
-        if let first = safe.first, ["=", "+", "-", "@", "\t", "\r"].contains(first) {
+        let trimmed = safe.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawStartsWithTrigger = safe.first.map { triggers.contains($0) } ?? false
+        let trimmedStartsWithTrigger = trimmed.first.map { triggers.contains($0) } ?? false
+        if rawStartsWithTrigger || trimmedStartsWithTrigger {
             safe = "'" + safe
         }
         let escaped = safe.replacingOccurrences(of: "\"", with: "\"\"")

@@ -61,6 +61,7 @@ from hedgerow.daemon import (
     daemon_pause,
     daemon_resume,
     daemon_up,
+    read_daemon_state,
     render_shell_hook,
     resolve_osv_snapshot,
     run_doctor,
@@ -155,6 +156,15 @@ def _fallback_site_paths() -> str:
             if root not in paths:
                 paths.append(root)
     return os.pathsep.join(paths)
+
+
+def _warn_daemon_reload() -> None:
+    if read_daemon_state() is not None:
+        print(
+            "hedgerow: note: daemon is running; "
+            "run 'hedgerow down && hedgerow up' to apply changes",
+            file=sys.stderr,
+        )
 
 
 def _version_line() -> str:
@@ -657,6 +667,7 @@ def _cmd_config(argv: list[str]) -> int:
             print(f"hedgerow config set: {exc}", file=sys.stderr)
             return 2
         print(f"set {args.key} in {target}")
+        _warn_daemon_reload()
         return 0
 
     try:
@@ -936,6 +947,7 @@ def _cmd_allow(argv: list[str]) -> int:
                 file=args.file,
             )
             print(f"added allow entry to {target}: {entry['rule']} {entry['package']}")
+            _warn_daemon_reload()
         elif args.action == "ack":
             entry = add_ack_entry(
                 target,
@@ -946,6 +958,7 @@ def _cmd_allow(argv: list[str]) -> int:
                 reason=args.reason,
             )
             print(f"added ack entry to {target}: {entry['rule']} {entry['package']}")
+            _warn_daemon_reload()
         elif args.action == "list":
             doc = list_entries(target)
             if args.json:
@@ -971,6 +984,7 @@ def _cmd_allow(argv: list[str]) -> int:
                 sha256=args.sha256,
             )
             print(f"removed {removed} entry(s) from {target}")
+            _warn_daemon_reload()
         return 0
     except (ConfigError, OSError) as exc:
         print(f"hedgerow allow {args.action}: {exc}", file=sys.stderr)

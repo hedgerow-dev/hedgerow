@@ -666,3 +666,109 @@ with open({str(out_file)!r}, "w") as f:
     assert capsys.readouterr().err == ""
     seen_quiet = json.loads(out_file.read_text(encoding="utf-8"))
     assert all(v is None for v in seen_quiet.values())
+
+
+def test_reload_hint_emitted_only_when_daemon_running(monkeypatch, tmp_path, capsys):
+    from buckthorn.findings import COVERAGE_RULE_IDS
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    hint = "hedgerow: note: daemon is running; run 'hedgerow down && hedgerow up' to apply changes"
+    allowlist = tmp_path / "allow.json"
+    sha = "a" * 64
+    gap_rule = sorted(COVERAGE_RULE_IDS)[0]
+
+    # Daemon stopped: no reload hints on stderr.
+    assert (
+        main(
+            [
+                "allow",
+                "add",
+                "--no-config",
+                "--allowlist",
+                str(allowlist),
+                "--rule",
+                "BKT-TEST-1",
+                "--package",
+                "demo",
+                "--reason",
+                "test",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
+    assert main(["config", "set", "proxy.min_age", "2d"]) == 0
+    assert capsys.readouterr().err == ""
+
+    # Daemon running: reload hints appear on stderr for allow add/ack/remove and config set.
+    state_file = tmp_path / "state" / "hedgerow" / "daemon.json"
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.write_text(
+        json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:1"}),
+        encoding="utf-8",
+    )
+
+    assert (
+        main(
+            [
+                "allow",
+                "add",
+                "--no-config",
+                "--allowlist",
+                str(allowlist),
+                "--rule",
+                "BKT-TEST-2",
+                "--package",
+                "demo2",
+                "--reason",
+                "test",
+            ]
+        )
+        == 0
+    )
+    assert hint in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                "allow",
+                "ack",
+                "--no-config",
+                "--allowlist",
+                str(allowlist),
+                "--rule",
+                gap_rule,
+                "--package",
+                "demo3",
+                "--version",
+                "1.0.0",
+                "--sha256",
+                sha,
+                "--reason",
+                "reviewed",
+            ]
+        )
+        == 0
+    )
+    assert hint in capsys.readouterr().err
+
+    assert (
+        main(
+            [
+                "allow",
+                "remove",
+                "--no-config",
+                "--allowlist",
+                str(allowlist),
+                "--rule",
+                "BKT-TEST-2",
+                "--package",
+                "demo2",
+            ]
+        )
+        == 0
+    )
+    assert hint in capsys.readouterr().err
+
+    assert main(["config", "set", "proxy.min_age", "3d"]) == 0
+    assert hint in capsys.readouterr().err
