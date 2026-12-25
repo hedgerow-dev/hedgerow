@@ -360,11 +360,13 @@ def _run(argv: list[str]) -> int:
         cfg.audit_log = args.audit_log
 
     env = os.environ.copy()
-    if proxy_enabled and not args.quiet:
+    if proxy_enabled:
         bypasses = [k for k in BYPASS_ENV_VARS if env.get(k, "").strip()]
-        if bypasses:
+        for k in BYPASS_ENV_VARS:
+            env.pop(k, None)
+        if bypasses and not args.quiet:
             print(
-                f"hedgerow: warning: {', '.join(bypasses)} set; extra indexes bypass the proxy",
+                f"hedgerow: warning: {', '.join(bypasses)} set; stripped so installs use the proxy",
                 file=sys.stderr,
             )
 

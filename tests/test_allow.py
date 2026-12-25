@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -141,3 +142,27 @@ def test_allow_default_path_uses_config_dir(monkeypatch, tmp_path, capsys):
     assert not (other_cwd / "buckthorn-allow.json").exists()
     expected = tmp_path / "cfg" / "hedgerow" / "buckthorn-allow.json"
     assert expected.is_file()
+    if os.name != "nt":
+        assert (expected.stat().st_mode & 0o777) == 0o600
+
+    project_allow = other_cwd / "buckthorn-allow.json"
+    assert (
+        main(
+            [
+                "allow",
+                "add",
+                "--allowlist",
+                str(project_allow),
+                "--rule",
+                "BKT-EXFIL-003",
+                "--package",
+                "demo",
+                "--reason",
+                "project local location check",
+            ]
+        )
+        == 0
+    )
+    assert project_allow.is_file()
+    if os.name != "nt":
+        assert (project_allow.stat().st_mode & 0o777) == 0o644

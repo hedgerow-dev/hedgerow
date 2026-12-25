@@ -57,18 +57,27 @@ _UNTIL_RE = re.compile(r"^until\s+(\d{1,2}):(\d{2})$", re.IGNORECASE)
 _HOOK_START = "# >>> hedgerow >>>"
 _HOOK_END = "# <<< hedgerow <<<"
 _HOOK_PROBE_PY = (
-    "import json, os, sys, urllib.request\n"
+    "import json, os, stat, sys, urllib.parse, urllib.request\n"
     "from datetime import datetime, timezone\n"
+    "fd = -1\n"
     "try:\n"
     "    p = sys.argv[1]\n"
-    "    if os.path.islink(p):\n"
+    "    fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))\n"
+    "    st = os.fstat(fd)\n"
+    "    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:\n"
     "        raise SystemExit(0)\n"
-    "    d = json.load(open(p, encoding='utf-8'))\n"
+    "    with os.fdopen(fd, 'rb') as fh:\n"
+    "        fd = -1\n"
+    "        raw = fh.read(65536)\n"
+    "    d = json.loads(raw.decode('utf-8'))\n"
     "    pid = d.get('pid')\n"
     "    u = str(d.get('url', '')).rstrip('/')\n"
+    "    parsed = urllib.parse.urlparse(u)\n"
+    "    host = (parsed.hostname or '').lower()\n"
     "    if (\n"
     "        isinstance(pid, int) and not isinstance(pid, bool) and pid > 0\n"
-    "        and u.startswith(('http://', 'https://'))\n"
+    "        and parsed.scheme in ('http', 'https')\n"
+    "        and host in ('127.0.0.1', 'localhost', '::1')\n"
     "    ):\n"
     "        os.kill(pid, 0)\n"
     "        ps = d.get('paused_until')\n"
@@ -86,6 +95,12 @@ _HOOK_PROBE_PY = (
     "                print(u)\n"
     "except Exception:\n"
     "    pass\n"
+    "finally:\n"
+    "    if fd >= 0:\n"
+    "        try:\n"
+    "            os.close(fd)\n"
+    "        except OSError:\n"
+    "            pass\n"
 )
 
 
@@ -713,6 +728,7 @@ def run_doctor(
 
 def render_shell_hook(shell: str) -> str:
     tools = ("pip", "pip3", "uv", "npm", "pnpm", "yarn", "npx")
+    unset_args = " ".join(f"-u {k}" for k in BYPASS_ENV_VARS)
     if shell in ("zsh", "bash"):
         lines = [
             f'# hedgerow shell hook for {shell}. Add: eval "$(hedgerow shell-hook {shell})"',
@@ -738,13 +754,14 @@ def render_shell_hook(shell: str) -> str:
             "    return $?",
             "  fi",
             '  if [ -n "$url" ]; then',
-            '    PIP_INDEX_URL="${url%/}/pypi/" \\',
-            '    UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
-            '    npm_config_registry="${url%/}/npm/" \\',
-            '    YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
-            '    HF_ENDPOINT="${url%/}/hf" \\',
-            '    HF_HUB_DISABLE_XET="1" \\',
-            '    command "$tool" "$@"',
+            f"    command env {unset_args} \\",
+            '      PIP_INDEX_URL="${url%/}/pypi/" \\',
+            '      UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
+            '      npm_config_registry="${url%/}/npm/" \\',
+            '      YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
+            '      HF_ENDPOINT="${url%/}/hf" \\',
+            '      HF_HUB_DISABLE_XET="1" \\',
+            '      "$tool" "$@"',
             "  else",
             '    hedgerow run -- "$tool" "$@"',
             "  fi",
@@ -791,7 +808,7 @@ def render_shell_hook(shell: str) -> str:
             '            set -lx YARN_NPM_REGISTRY_SERVER "$clean/npm/"',
             '            set -lx HF_ENDPOINT "$clean/hf"',
             "            set -lx HF_HUB_DISABLE_XET 1",
-            "            command $tool $rest",
+            f"            command env {unset_args} $tool $rest",
             "        end",
             "    else",
             "        hedgerow run -- $tool $rest",

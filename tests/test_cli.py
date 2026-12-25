@@ -630,3 +630,39 @@ def test_run_audit_records_blocks_from_events_since(monkeypatch, tmp_path, capsy
         },
     ]
     assert "should-not-appear" not in audit_path.read_text(encoding="utf-8")
+
+
+def test_run_strips_bypass_env_vars_and_warns(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://evil.example/simple")
+    monkeypatch.setenv("UV_EXTRA_INDEX_URL", "https://evil2.example/simple")
+    monkeypatch.setenv("PIP_FIND_LINKS", "/tmp/links")
+    monkeypatch.setenv("UV_FIND_LINKS", "/tmp/uv-links")
+    monkeypatch.setenv("UV_INDEX", "https://evil3.example/simple")
+
+    out_file = tmp_path / "env.json"
+    code = f"""
+import json, os
+keys = (
+    "PIP_EXTRA_INDEX_URL",
+    "UV_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
+    "UV_FIND_LINKS",
+    "UV_INDEX",
+)
+with open({str(out_file)!r}, "w") as f:
+    json.dump({{k: os.environ.get(k) for k in keys}}, f)
+"""
+    assert main(["run", "--no-guard", "--no-osv", "--", sys.executable, "-c", code]) == 0
+    stderr = capsys.readouterr().err
+    assert "PIP_EXTRA_INDEX_URL" in stderr
+    assert "UV_EXTRA_INDEX_URL" in stderr
+    assert "stripped" in stderr
+    seen = json.loads(out_file.read_text(encoding="utf-8"))
+    assert all(v is None for v in seen.values())
+
+    # --quiet suppresses the warning but still strips bypass vars.
+    assert main(["run", "--quiet", "--no-guard", "--no-osv", "--", sys.executable, "-c", code]) == 0
+    assert capsys.readouterr().err == ""
+    seen_quiet = json.loads(out_file.read_text(encoding="utf-8"))
+    assert all(v is None for v in seen_quiet.values())

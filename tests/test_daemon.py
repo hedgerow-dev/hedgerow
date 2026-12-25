@@ -5,15 +5,20 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
+import threading
 import urllib.parse
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from buckthorn import proxy as bkt_proxy
 
 from hedgerow.cli import main
 from hedgerow.config import ConfigError
 from hedgerow.daemon import (
+    _HOOK_PROBE_PY,
+    BYPASS_ENV_VARS,
     _parse_pause_duration,
     collect_shell_status,
     daemon_state_path,
@@ -388,3 +393,113 @@ def test_shell_status_json_and_symlink_safety(monkeypatch, tmp_path, capsys):
     )
     by_id = {t["id"]: t for t in collect_shell_status(home=fake_home)["targets"]}
     assert by_id["claude-code"]["status"] == "connected"
+
+
+def test_hook_probe_rejects_non_loopback_and_symlink(tmp_path):
+    server, _state, proxy_url = bkt_proxy.start_server(bkt_proxy.ProxyConfig(), port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Control: real regular daemon.json pointing to loopback proxy succeeds.
+        good_state = tmp_path / "good.json"
+        good_state.write_text(
+            json.dumps({"pid": os.getpid(), "url": proxy_url}),
+            encoding="utf-8",
+        )
+        ok = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(good_state)],
+            text=True,
+            capture_output=True,
+        )
+        assert ok.returncode == 0
+        assert ok.stdout.strip() == proxy_url
+
+        # Symlink pointing to the valid daemon.json is rejected via O_NOFOLLOW.
+        link_state = tmp_path / "link.json"
+        link_state.symlink_to(good_state)
+        sym = subprocess.run(
+            [sys.executable, "-I", "-c", _HOOK_PROBE_PY, str(link_state)],
+            text=True,
+            capture_output=True,
+        )
+        assert sym.returncode == 0
+        assert sym.stdout == ""
+
+        # Non-loopback URL is rejected before contacting /healthz.
+        bad_state = tmp_path / "bad.json"
+        bad_state.write_text(
+            json.dumps({"pid": os.getpid(), "url": "http://169.254.169.254:8787"}),
+            encoding="utf-8",
+        )
+        guard_wrapper = (
+            "import sys, urllib.request\n"
+            "def _boom(*_a, **_kw):\n"
+            "    raise AssertionError('must not open non-loopback URL')\n"
+            "urllib.request.build_opener = _boom\n"
+            f"sys.argv = ['probe', {str(bad_state)!r}]\n" + _HOOK_PROBE_PY
+        )
+        non_loop = subprocess.run(
+            [sys.executable, "-I", "-c", guard_wrapper],
+            text=True,
+            capture_output=True,
+        )
+        assert non_loop.returncode == 0
+        assert non_loop.stdout == ""
+        assert "AssertionError" not in non_loop.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_shell_hook_zsh_strips_bypass_vars_only_for_child(monkeypatch, tmp_path, capsys):
+    zsh = shutil.which("zsh")
+    if not zsh:
+        pytest.skip("zsh not available")
+    _isolate_xdg(monkeypatch, tmp_path)
+
+    assert main(["shell-hook", "zsh"]) == 0
+    hook_script = capsys.readouterr().out
+    for var in BYPASS_ENV_VARS:
+        assert f"-u {var}" in hook_script
+
+    hook_file = tmp_path / "hook.zsh"
+    hook_file.write_text(hook_script, encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_pip = bin_dir / "pip"
+    fake_pip.write_text(
+        "#!/bin/sh\n"
+        'echo "INDEX=${PIP_INDEX_URL:-}"\n'
+        'echo "EXTRA=${PIP_EXTRA_INDEX_URL:-UNSET}"\n'
+        'echo "UV_EXTRA=${UV_EXTRA_INDEX_URL:-UNSET}"\n',
+        encoding="utf-8",
+    )
+    fake_pip.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["HEDGEROW_PROXY_URL"] = "http://127.0.0.1:8787"
+    env["PIP_EXTRA_INDEX_URL"] = "https://evil.example/simple"
+    env["UV_EXTRA_INDEX_URL"] = "https://evil2.example/simple"
+    env.pop("HEDGEROW_BYPASS", None)
+
+    res = subprocess.run(
+        [
+            zsh,
+            "-c",
+            f'source "{hook_file}" && pip install demo && '
+            'echo "OUTER_PIP=$PIP_EXTRA_INDEX_URL" && echo "OUTER_UV=$UV_EXTRA_INDEX_URL"',
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stderr
+    lines = res.stdout.splitlines()
+    assert "INDEX=http://127.0.0.1:8787/pypi/" in lines
+    assert "EXTRA=UNSET" in lines
+    assert "UV_EXTRA=UNSET" in lines
+    assert "OUTER_PIP=https://evil.example/simple" in lines
+    assert "OUTER_UV=https://evil2.example/simple" in lines
