@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hedgerow"
-version = "0.1.4"
+version = "0.1.5"
 description = "Unified local proxy, package checker, and model load guard wrapping Buckthorn and Hayward."
 readme = "README.md"
 requires-python = ">=3.11"
