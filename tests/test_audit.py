@@ -50,10 +50,15 @@ def test_audit_offline_scans_models_and_skips_lockfiles_and_mcp(monkeypatch, tmp
     assert rc == 1
     report = json.loads(capsys.readouterr().out)
     assert report["verdict"] == "flagged"
+    assert report["versions"]["hedgerow"]
+    assert report["versions"]["buckthorn"]
+    assert report["versions"]["hayward"]
     assert report["counts"]["models"] == 2
     assert report["counts"]["lockfiles"] == 0
     assert report["counts"]["mcp_configs"] == 0
-    assert any(f["category"] == "model" and f["target"] == "evil.pkl" for f in report["findings"])
+    model_hits = [f for f in report["findings"] if f["category"] == "model"]
+    assert any(f["file"] == "evil.pkl" and f["target"] == "evil.pkl" for f in model_hits)
+    assert all("evidence" in f and "line" in f for f in model_hits)
     skipped_cats = {s["category"] for s in report["skipped"]}
     assert skipped_cats == {"lockfile", "mcp"}
     assert all(s["reason"] == "offline mode" for s in report["skipped"])
@@ -99,7 +104,7 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
     def fake_lock(_path: Path):
         return [
             Result(
-                "evil-1.0.whl",
+                "evil-1.0-py3-none-any.whl",
                 "a" * 64,
                 [Finding("BKT-TEST-001", "lockfile hit", Severity.MEDIUM, "evil.pth")],
             )
@@ -114,7 +119,7 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
             )
         ]
 
-    cfg = load_config(cwd=repo)
+    cfg = load_config()
     rc, report = audit_repo(
         repo,
         cfg,
@@ -124,8 +129,13 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
         mcp_checker=fake_mcp,
     )
     assert rc == 1  # malicious pickle is critical
+    assert report["verdict"] == "flagged"
     assert report["counts"] == {"models": 1, "lockfiles": 1, "mcp_configs": 1}
     assert {f["category"] for f in report["findings"]} == {"model", "lockfile", "mcp"}
+    lock_hit = next(f for f in report["findings"] if f["category"] == "lockfile")
+    assert lock_hit["file"] == "uv.lock"
+    assert lock_hit["artifact"] == "evil-1.0-py3-none-any.whl"
+    assert lock_hit["member"] == "evil.pth"
 
     sarif = render_sarif(report)
     assert len(sarif["runs"][0]["results"]) >= 3
@@ -133,8 +143,8 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
     assert "BKT-TEST-001" in rule_ids
     assert "BKT-TEST-002" in rule_ids
 
-    # Threshold never passes exit 0 even with findings.
-    rc_never, _ = audit_repo(
+    # Threshold `never` exits 0 while verdict still reports `flagged`.
+    rc_never, report_never = audit_repo(
         repo,
         cfg,
         offline=False,
@@ -143,6 +153,51 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
         mcp_checker=fake_mcp,
     )
     assert rc_never == 0
+    assert report_never["verdict"] == "flagged"
+
+    # Real allowlist must NOT crash (regression test for _apply_allowlist list bug).
+    allow_file = tmp_path / "allow.json"
+    allow_file.write_text(
+        json.dumps(
+            {
+                "allow": [
+                    {
+                        "rule": "BKT-TEST-001",
+                        "package": "evil",
+                        "version": "1.0",
+                        "reason": "reviewed fixture",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg.proxy.allowlist = allow_file
+    _rc_al, report_al = audit_repo(
+        repo,
+        cfg,
+        offline=False,
+        fail_on="never",
+        lockfile_checker=fake_lock,
+        mcp_checker=fake_mcp,
+    )
+    assert not any(f["rule_id"] == "BKT-TEST-001" for f in report_al["findings"])
+
+
+def test_audit_refuses_symlinked_mcp_parent_dir(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside_cursor"
+    outside.mkdir()
+    (outside / "mcp.json").write_text('{"mcpServers":{}}', encoding="utf-8")
+    (repo / ".cursor").symlink_to(outside)
+
+    assert main(["audit", str(repo), "--offline", "--format", "json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert any(
+        s["target"] == ".cursor/mcp.json" and "symlink" in s["reason"] for s in report["skipped"]
+    )
 
 
 def test_cache_status_clear_and_symlink_refusal(monkeypatch, tmp_path, capsys):

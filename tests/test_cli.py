@@ -324,7 +324,7 @@ with open({str(out_file)!r}, "w") as f:
     assert main(["run", "--no-guard", "--", sys.executable, "-c", code]) == 0
     data = json.loads(out_file.read_text())
     assert data["status"] == 200
-    assert data["guard"] is None
+    assert data["guard"] == "off"
 
 
 def test_run_propagates_exit_code_and_shuts_down_proxy(monkeypatch, tmp_path):
@@ -422,3 +422,51 @@ def test_init_without_lockfile_and_symlink_refusal(monkeypatch, tmp_path, capsys
     (linked / "hedgerow.toml").symlink_to(outside)
     assert main(["init", str(linked)]) == 2
     assert "symlink" in capsys.readouterr().err
+
+
+def test_run_sitecustomize_chains_existing_and_validates_flags(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    existing_dir = tmp_path / "existing_site"
+    existing_dir.mkdir()
+    marker = tmp_path / "chained.txt"
+    (existing_dir / "sitecustomize.py").write_text(
+        f"open({str(marker)!r}, 'w').write('ok')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(existing_dir))
+    assert main(["run", "--no-proxy", "--", sys.executable, "-c", "pass"]) == 0
+    assert marker.read_text(encoding="utf-8") == "ok"
+
+    # Reject invalid remote_code and embedded credentials in upstream URLs.
+    assert main(["run", "--remote-code", "/", "--", sys.executable, "-c", "pass"]) == 2
+    assert main(["run", "--remote-code", "a,b", "--", sys.executable, "-c", "pass"]) == 2
+    assert (
+        main(
+            [
+                "run",
+                "--pypi-upstream",
+                "https://u:p@example.com/simple",
+                "--",
+                sys.executable,
+                "-c",
+                "pass",
+            ]
+        )
+        == 2
+    )
+    # Missing OSV snapshot fails closed when --osv is explicitly passed.
+    monkeypatch.setenv("BUCKTHORN_OSV_DIR", str(tmp_path / "no-osv"))
+    assert main(["run", "--osv", "--no-guard", "--", sys.executable, "-c", "pass"]) == 2
+    capsys.readouterr()
+
+
+def test_action_yml_and_version_consistency():
+    import re
+    import tomllib
+
+    root = Path(__file__).parent.parent
+    pyproject_ver = tomllib.loads((root / "pyproject.toml").read_text())["project"]["version"]
+    assert pyproject_ver == __version__
+    action = (root / "action.yml").read_text(encoding="utf-8")
+    for script in re.findall(r"run: \|\n((?:        .*\n|\n)*)", action):
+        assert "${{" not in script

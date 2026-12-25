@@ -72,12 +72,37 @@ def test_doctor_passes_and_warns_on_bypass_env(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("shell", ["zsh", "bash", "fish"])
-def test_shell_hook_syntax(capsys, shell):
+def test_shell_hook_syntax_and_hardening(capsys, shell):
     assert main(["shell-hook", shell]) == 0
     script = capsys.readouterr().out
     assert "HEDGEROW_BYPASS" in script
     assert "_hedgerow_wrap" in script
+    assert "python3 -I" in script
+    assert "X-Hedgerow-Proxy" in script
+    assert "YARN_NPM_REGISTRY_SERVER" in script
+    if shell == "fish":
+        assert "set -lx PIP_INDEX_URL" in script
+        assert "env PIP_INDEX_URL" not in script
     exe = shutil.which(shell)
     if exe and shell in ("zsh", "bash"):
         res = subprocess.run([exe, "-n"], input=script, text=True, capture_output=True)
         assert res.returncode == 0, res.stderr
+
+
+def test_daemon_down_does_not_kill_unrelated_pid_or_boolean_pid(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    state_file = daemon_state_path()
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    # Boolean PID must be rejected as stale, never targeting PID 1.
+    state_file.write_text(json.dumps({"pid": True, "url": "http://127.0.0.1:1"}), encoding="utf-8")
+    assert main(["down"]) == 0
+    assert not state_file.exists()
+
+    # Our own live PID with a dead/non-proxy URL must NOT be signaled.
+    state_file.write_text(
+        json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:1"}),
+        encoding="utf-8",
+    )
+    assert main(["down"]) == 0
+    assert "not killed" in capsys.readouterr().out
+    assert not state_file.exists()

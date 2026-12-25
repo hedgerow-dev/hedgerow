@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,8 @@ from hayward.findings import is_coverage_gap
 from hayward.scanner import ModelFileScanner
 
 from hedgerow import __version__
-from hedgerow.config import HedgerowConfig
+from hedgerow.config import ConfigError, HedgerowConfig
+from hedgerow.daemon import resolve_osv_snapshot
 
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _SARIF_LEVEL = {
@@ -27,7 +30,13 @@ _SARIF_LEVEL = {
     "low": "warning",
     "info": "note",
 }
-_MCP_CANDIDATES = (".mcp.json", "mcp.json", ".cursor/mcp.json", ".vscode/mcp.json")
+_MCP_CANDIDATES = (
+    ".mcp.json",
+    "mcp.json",
+    ".cursor/mcp.json",
+    ".vscode/mcp.json",
+    "claude_desktop_config.json",
+)
 _MODEL_EXCLUDES = [
     ".git/**",
     ".venv/**",
@@ -57,23 +66,39 @@ def _severity_value(raw: Any) -> str:
     return text if text in _SEVERITY_ORDER else "info"
 
 
-def _audit_models(root: Path) -> tuple[int, list[dict[str, Any]]]:
+def _audit_models(root: Path, extra_excludes: list[str]) -> tuple[int, list[dict[str, Any]]]:
     scanner = ModelFileScanner()
-    files = scanner.discover_files(root, exclude=_MODEL_EXCLUDES)
+    excludes = [*_MODEL_EXCLUDES, *extra_excludes]
+    files = scanner.discover_files(root, exclude=excludes)
     findings: list[dict[str, Any]] = []
     for path in files:
         rel = _rel_posix(path, root)
         for f in scanner.scan_file(path):
             sev = _severity_value(f.severity)
+            evidence: dict[str, Any] = {}
+            conf = getattr(f, "confidence", None)
+            if conf is not None:
+                evidence["confidence"] = getattr(conf, "value", conf)
+            cat = getattr(f, "category", None)
+            if cat is not None:
+                evidence["hayward_category"] = getattr(cat, "value", cat)
+            reason = getattr(f, "reason", None)
+            if reason:
+                evidence["reason"] = str(reason)
             findings.append(
                 {
                     "source": "hayward",
                     "category": "model",
                     "rule_id": f.rule_id,
                     "severity": sev,
+                    "file": rel,
+                    "line": getattr(f, "line", None),
+                    "artifact": None,
+                    "member": None,
                     "target": rel,
                     "message": f.message,
                     "coverage_gap": is_coverage_gap(f),
+                    "evidence": evidence,
                 }
             )
     return len(files), findings
@@ -86,10 +111,10 @@ def _normalize_bkt_results(
     allow: list[dict[str, str]],
     ack: list[dict[str, str]],
 ) -> list[dict[str, Any]]:
+    if allow or ack:
+        bkt_cli._apply_allowlist(results, allow, ack)
     findings: list[dict[str, Any]] = []
     for result in results:
-        if allow or ack:
-            bkt_cli._apply_allowlist(result, allow, ack)
         for f in result.findings:
             sev = _severity_value(f.severity)
             findings.append(
@@ -98,21 +123,45 @@ def _normalize_bkt_results(
                     "category": category,
                     "rule_id": f.rule_id,
                     "severity": sev,
+                    "file": label,
+                    "line": None,
+                    "artifact": result.path or None,
+                    "member": getattr(f, "file_path", None) or None,
                     "target": f"{label}:{result.path}" if result.path else label,
                     "message": f.message,
                     "coverage_gap": f.rule_id in COVERAGE_RULE_IDS,
+                    "evidence": {},
                 }
             )
     return findings
 
 
+def _has_symlink_component(root: Path, rel: str) -> bool:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def _discover_mcp_configs(root: Path) -> tuple[list[tuple[str, Any]], list[dict[str, str]]]:
     found: list[tuple[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    root_resolved = root.resolve()
     for rel in _MCP_CANDIDATES:
-        candidate = root / rel
-        if candidate.is_symlink():
+        if _has_symlink_component(root, rel):
             skipped.append({"target": rel, "category": "mcp", "reason": "symlink refused"})
+            continue
+        candidate = root / rel
+        if not candidate.exists():
+            continue
+        try:
+            if not candidate.resolve().is_relative_to(root_resolved):
+                skipped.append({"target": rel, "category": "mcp", "reason": "outside root"})
+                continue
+        except ValueError:
+            skipped.append({"target": rel, "category": "mcp", "reason": "outside root"})
             continue
         if not candidate.is_file():
             continue
@@ -137,6 +186,9 @@ def audit_repo(
     include_mcp: bool = True,
     fail_on: str = "low",
     fail_on_coverage: bool = False,
+    exclude: list[str] | None = None,
+    cache_dir_override: Path | None = None,
+    no_cache: bool = False,
     lockfile_checker: Callable[[Path], list[Any]] | None = None,
     mcp_checker: Callable[[str, Any], list[Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
@@ -158,11 +210,17 @@ def audit_repo(
     counts = {"models": 0, "lockfiles": 0, "mcp_configs": 0}
 
     if include_models:
-        model_count, model_findings = _audit_models(root)
+        model_count, model_findings = _audit_models(root, list(exclude or ()))
         counts["models"] = model_count
         findings.extend(model_findings)
 
-    cache_dir = config.proxy.effective_cache_dir()
+    if no_cache:
+        cache_dir: Path | None = None
+    elif cache_dir_override is not None:
+        cache_dir = cache_dir_override
+    else:
+        cache_dir = config.proxy.effective_cache_dir()
+
     lockfiles, bkt_skipped = bkt_init.find_lockfiles(root) if include_lockfiles else ([], [])
     for rel, why in bkt_skipped:
         skipped.append({"target": rel, "category": "lockfile", "reason": why})
@@ -188,62 +246,77 @@ def audit_repo(
                     held = bool(bkt_cli._min_age(min_age_arg)[0])
                     hold_fn = bkt_cli._hold(min_age_arg)
                     with bkt_osv.consult(config.proxy.osv) as osv_state:
-                        known = (
+                        resolve_osv_snapshot(osv_state)
+                        unheld = (
                             bkt_cli._known_malware(osv_state, allow)
-                            if osv_state.status == "ok"
+                            if osv_state.snapshot is not None
                             else None
                         )
-                        checker = hold_fn or known
-                        if hold_fn and known:
-
-                            def _combined(eco: str, name: str, ver: str) -> list[Any]:
-                                return [*hold_fn(eco, name, ver), *known(eco, name, ver)]
-
-                            checker = _combined
+                        known = (
+                            bkt_cli._known_malware(osv_state, allow, hold=hold_fn)
+                            if osv_state.snapshot is not None
+                            else hold_fn
+                        )
                         for rel in lockfiles:
                             counts["lockfiles"] += 1
+                            is_npm = Path(rel).name in bkt_lock.NPM_LOCKFILES
                             res = bkt_cli._check_lockfile(
                                 root / rel,
                                 cache_dir=cache_dir,
                                 all_files=False,
                                 show_progress=False,
-                                known_malware=checker,
-                                held=held,
+                                known_malware=unheld if is_npm else known,
+                                held=held and not is_npm,
                             )
                             findings.extend(
                                 _normalize_bkt_results("lockfile", rel, res, allow, ack)
                             )
-                except (bkt_cli.InputError, bkt_osv.SnapshotError, ValueError) as exc:
+                except (
+                    bkt_cli.InputError,
+                    bkt_osv.SnapshotError,
+                    ConfigError,
+                    ValueError,
+                ) as exc:
                     raise AuditError(str(exc)) from exc
 
         if include_mcp and mcp_found:
             for rel, entries in mcp_found:
                 counts["mcp_configs"] += 1
-                if mcp_checker is not None:
-                    res = mcp_checker(rel, entries)
-                else:
-                    res = bkt_mcp.check(entries, cache_dir=cache_dir)
+                try:
+                    if mcp_checker is not None:
+                        res = mcp_checker(rel, entries)
+                    else:
+                        res = bkt_mcp.check(entries, cache_dir=cache_dir)
+                except (OSError, ValueError) as exc:
+                    raise AuditError(f"mcp {rel}: {exc}") from exc
                 findings.extend(_normalize_bkt_results("mcp", rel, res, allow, ack))
 
     findings.sort(key=lambda f: (_SEVERITY_ORDER.get(f["severity"], 9), f["target"], f["rule_id"]))
 
-    threshold = -1 if fail_on == "never" else _SEVERITY_ORDER[fail_on]
-    has_flag = any(
-        (not f["coverage_gap"]) and _SEVERITY_ORDER.get(f["severity"], 9) <= threshold
-        for f in findings
-    )
+    has_any_flag = any(not f["coverage_gap"] for f in findings)
     has_gap = any(f["coverage_gap"] for f in findings)
-    if has_flag:
+    if has_any_flag:
         verdict = "flagged"
     elif has_gap:
         verdict = "not_verified"
     else:
         verdict = "clean"
 
+    threshold = -1 if fail_on == "never" else _SEVERITY_ORDER[fail_on]
+    fails_threshold = any(
+        (not f["coverage_gap"]) and _SEVERITY_ORDER.get(f["severity"], 9) <= threshold
+        for f in findings
+    )
+
     report: dict[str, Any] = {
         "schema_version": 1,
         "tool": "hedgerow",
         "version": __version__,
+        "versions": {
+            "hedgerow": __version__,
+            "buckthorn": importlib.metadata.version("buckthorn"),
+            "hayward": importlib.metadata.version("hayward"),
+        },
         "root": str(root.resolve()),
         "offline": offline,
         "verdict": verdict,
@@ -251,7 +324,7 @@ def audit_repo(
         "findings": findings,
         "skipped": skipped,
     }
-    exit_code = 1 if (has_flag or (fail_on_coverage and has_gap)) else 0
+    exit_code = 1 if (fails_threshold or (fail_on_coverage and has_gap)) else 0
     return exit_code, report
 
 
@@ -282,7 +355,8 @@ def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
                 "shortDescription": {"text": f["message"]},
                 "properties": {"source": f["source"], "category": f["category"]},
             }
-        uri = f["target"].split(":", 1)[0]
+        raw_file = f.get("file") or f["target"]
+        uri = urllib.parse.quote(str(raw_file), safe="/")
         results.append(
             {
                 "ruleId": rid,

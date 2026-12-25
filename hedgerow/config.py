@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -64,6 +65,38 @@ def cache_dir() -> Path:
 
 def state_dir() -> Path:
     return _xdg("XDG_STATE_HOME", ".local/state")
+
+
+def _is_within(path: Path, base: Path) -> bool:
+    try:
+        path.resolve().relative_to(base.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_upstream_url(raw: str, label: str) -> str:
+    val = raw.strip()
+    parsed = urllib.parse.urlparse(val)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigError(f"{label} must be an http:// or https:// URL")
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{label} must not contain embedded credentials")
+    return val
+
+
+def validate_remote_code(repos: list[str], label: str) -> list[str]:
+    cleaned: list[str] = []
+    for entry in repos:
+        if not isinstance(entry, str):
+            raise ConfigError(f"{label} must be a list of non-empty strings")
+        val = entry.strip()
+        if not val or not val.strip("/"):
+            raise ConfigError(f"{label} entries must not be empty")
+        if "," in val:
+            raise ConfigError(f"{label} entries must not contain commas: {val!r}")
+        cleaned.append(val)
+    return cleaned
 
 
 @dataclass
@@ -151,13 +184,15 @@ class HedgerowConfig:
 def starter_config_toml() -> str:
     return """\
 # hedgerow configuration. Zero telemetry, no root CA.
+# Pass explicitly with `--config hedgerow.toml` (project files are never auto-loaded).
 
 [proxy]
 enabled = true
 host = "127.0.0.1"
 port = 8787
 min_age = "7d"
-osv = true
+# Enable after running `hedgerow osv refresh`:
+# osv = true
 cache_enabled = true
 cache_max_bytes = "512M"
 max_bytes = "50M"
@@ -204,17 +239,36 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     return (base_dir / p).resolve()
 
 
-def _check_regular_not_symlink(path: Path, label: str) -> None:
+def read_regular_file_bytes(path: Path, label: str, max_bytes: int, *, tail: bool = False) -> bytes:
+    """Open a regular non-symlink file safely (O_NOFOLLOW + fstat) and read bounded bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.lstat(path)
+        fd = os.open(path, flags)
     except FileNotFoundError as exc:
         raise ConfigError(f"{label} not found: {path}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise ConfigError(f"refusing symlink {label}: {path}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"{label} is not a regular file: {path}")
-    if st.st_size > _MAX_CONFIG_BYTES:
-        raise ConfigError(f"{label} exceeds {_MAX_CONFIG_BYTES} bytes: {path}")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ConfigError(f"refusing symlink {label}: {path}") from exc
+        raise ConfigError(f"cannot read {label} {path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"{label} is not a regular file: {path}")
+        if not tail and st.st_size > max_bytes:
+            raise ConfigError(f"{label} exceeds {max_bytes} bytes: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            if tail and st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+                raw = fh.read()
+                return raw.split(b"\n", 1)[-1]
+            return fh.read(max_bytes + 1)[:max_bytes]
+    except OSError as exc:
+        raise ConfigError(f"cannot read {label} {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _parse_proxy(raw: Any, base_dir: Path) -> ProxySettings:
@@ -276,12 +330,7 @@ def _parse_proxy(raw: Any, base_dir: Path) -> ProxySettings:
         settings.allowlist = _resolve_path(raw_al, base_dir)
     for key in ("pypi_upstream", "npm_upstream", "hf_upstream"):
         if key in raw:
-            val = _expect_str(raw, key, "proxy").strip()
-            parsed = urllib.parse.urlparse(val)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname:
-                raise ConfigError(f"[proxy].{key} must be an http:// or https:// URL")
-            if parsed.username or parsed.password:
-                raise ConfigError(f"[proxy].{key} must not contain embedded credentials")
+            val = validate_upstream_url(_expect_str(raw, key, "proxy"), f"[proxy].{key}")
             setattr(settings, key, val)
     return settings
 
@@ -311,35 +360,36 @@ def _parse_guard(raw: Any) -> GuardSettings:
         settings.vet_remote_code = _expect_bool(raw, "vet_remote_code", "guard")
     if "remote_code" in raw:
         repos = raw["remote_code"]
-        if not isinstance(repos, list) or not all(isinstance(r, str) and r.strip() for r in repos):
+        if not isinstance(repos, list):
             raise ConfigError("[guard].remote_code must be a list of non-empty strings")
-        settings.remote_code = [r.strip() for r in repos]
+        settings.remote_code = validate_remote_code(repos, "[guard].remote_code")
     return settings
 
 
-def load_config(explicit_path: Path | None = None, cwd: Path | None = None) -> HedgerowConfig:
-    """Load config from --config, ./hedgerow.toml, XDG config, or defaults."""
+def load_config(
+    explicit_path: Path | None = None,
+    *,
+    no_config: bool = False,
+) -> HedgerowConfig:
+    """Load config from --config or user XDG config.toml (never auto-loads repo files)."""
+    if no_config:
+        return HedgerowConfig()
+
     target: Path | None = None
     if explicit_path is not None:
         target = explicit_path.expanduser()
-        _check_regular_not_symlink(target, "config file")
+        raw_bytes = read_regular_file_bytes(target, "config file", _MAX_CONFIG_BYTES)
     else:
-        project_cfg = (cwd or Path.cwd()) / "hedgerow.toml"
         user_cfg = config_dir() / "config.toml"
-        if project_cfg.exists() or project_cfg.is_symlink():
-            _check_regular_not_symlink(project_cfg, "config file")
-            target = project_cfg
-        elif user_cfg.exists() or user_cfg.is_symlink():
-            _check_regular_not_symlink(user_cfg, "config file")
+        if user_cfg.is_symlink() or user_cfg.exists():
             target = user_cfg
-
-    if target is None:
-        return HedgerowConfig()
+            raw_bytes = read_regular_file_bytes(target, "config file", _MAX_CONFIG_BYTES)
+        else:
+            return HedgerowConfig()
 
     try:
-        raw_bytes = target.read_bytes()
         data = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"config file {target}: {exc}") from exc
 
     unknown_sections = sorted(set(data) - _SECTIONS)
@@ -388,19 +438,27 @@ def ensure_private_dir(path: Path) -> None:
         pass
 
 
+def _prepare_parent_dir(parent: Path, *, private_bases: tuple[Path, ...]) -> None:
+    if any(_is_within(parent, base) for base in private_bases):
+        ensure_private_dir(parent)
+    else:
+        if parent.is_symlink():
+            raise ConfigError(f"refusing symlink directory: {parent}")
+        parent.mkdir(parents=True, exist_ok=True)
+
+
 def write_private_text(path: Path, text: str, *, force: bool = True, mode: int = 0o600) -> None:
     if path.is_symlink():
         raise ConfigError(f"refusing to write symlink: {path}")
     if path.exists() and not force:
         raise ConfigError(f"file already exists (pass --force to overwrite): {path}")
-    ensure_private_dir(path.parent) if mode == 0o600 else path.parent.mkdir(
-        parents=True, exist_ok=True
-    )
+    _prepare_parent_dir(path.parent, private_bases=(config_dir(), state_dir(), cache_dir()))
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), mode)
             fh.write(text)
         os.replace(tmp_path, path)
     except BaseException:
@@ -409,37 +467,32 @@ def write_private_text(path: Path, text: str, *, force: bool = True, mode: int =
 
 
 def write_private_json(path: Path, data: dict[str, Any]) -> None:
-    write_private_text(path, json.dumps(data, sort_keys=True) + "\n", force=True)
+    write_private_text(path, json.dumps(data, sort_keys=True) + "\n", force=True, mode=0o600)
 
 
 def append_audit_event(path: Path, event: dict[str, Any]) -> None:
-    ensure_private_dir(path.parent)
-    if path.is_symlink():
-        raise ConfigError(f"refusing symlink audit log: {path}")
+    _prepare_parent_dir(path.parent, private_bases=(state_dir(),))
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
-    line = (json.dumps(event, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
     try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ConfigError(f"refusing symlink audit log: {path}") from exc
+        raise ConfigError(f"cannot open audit log {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"audit log is not a regular file: {path}")
+        line = (json.dumps(event, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
         os.write(fd, line)
     finally:
         os.close(fd)
 
 
 def read_audit_events(path: Path, limit: int = 20) -> list[dict[str, Any]]:
-    if not path.exists():
+    if not path.is_symlink() and not path.exists():
         return []
-    if path.is_symlink():
-        raise ConfigError(f"refusing symlink audit log: {path}")
-    st = os.lstat(path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ConfigError(f"audit log is not a regular file: {path}")
-    with path.open("rb") as fh:
-        if st.st_size > _MAX_AUDIT_READ_BYTES:
-            fh.seek(st.st_size - _MAX_AUDIT_READ_BYTES)
-            raw = fh.read()
-            raw = raw.split(b"\n", 1)[-1]
-        else:
-            raw = fh.read()
+    raw = read_regular_file_bytes(path, "audit log", _MAX_AUDIT_READ_BYTES, tail=True)
     events: list[dict[str, Any]] = []
     for line in raw.decode("utf-8", errors="replace").splitlines():
         line = line.strip()

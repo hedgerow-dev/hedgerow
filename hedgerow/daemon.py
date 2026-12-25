@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ BYPASS_ENV_VARS = (
     "UV_INDEX",
 )
 _PROXY_ENV_KEYS = ("PIP_INDEX_URL", "UV_DEFAULT_INDEX", "npm_config_registry", "HF_ENDPOINT")
+_MAX_HEALTH_BYTES = 64 * 1024
 
 
 def daemon_state_path() -> Path:
@@ -54,25 +56,56 @@ def daemon_log_path() -> Path:
     return state_dir() / "daemon.log"
 
 
+def daemon_lock_path() -> Path:
+    return state_dir() / "daemon.lock"
+
+
+def _valid_pid(pid: Any) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def resolve_osv_snapshot(
+    osv_state: bkt_osv.State, *, quiet: bool = False
+) -> bkt_osv.Snapshot | None:
+    """Fail closed when OSV was required but unavailable; warn and keep stale snapshots."""
+    if getattr(osv_state, "not_consulted", False):
+        msg = getattr(osv_state, "message", "") or f"OSV snapshot unavailable ({osv_state.status})"
+        raise ConfigError(msg)
+    if osv_state.status == "stale" and not quiet:
+        print(
+            "hedgerow: warning: offline OSV malware snapshot is stale (run `hedgerow osv refresh`)",
+            file=sys.stderr,
+        )
+    return osv_state.snapshot
+
+
 def _loopback_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def query_health(url: str, timeout: float = 1.5) -> dict[str, Any] | None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
     target = url.rstrip("/") + "/healthz"
     req = urllib.request.Request(target, method="GET")  # noqa: S310
     try:
         with _loopback_opener().open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            data = json.loads(resp.read().decode("utf-8"))
+            if resp.headers.get("X-Hedgerow-Proxy") != "active":
+                return None
+            raw = resp.read(_MAX_HEALTH_BYTES + 1)
+            if len(raw) > _MAX_HEALTH_BYTES:
+                return None
+            data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else None
     except (OSError, ValueError, urllib.error.URLError):
         return None
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if not _valid_pid(pid):
         return False
     if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
         try:
@@ -95,7 +128,7 @@ def _read_raw_state(path: Path) -> dict[str, Any] | None:
         return None
     try:
         st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_HEALTH_BYTES:
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
@@ -109,7 +142,7 @@ def read_daemon_state(path: Path | None = None) -> dict[str, Any] | None:
     if data is None:
         return None
     pid = data.get("pid")
-    if not isinstance(pid, int) or not _pid_alive(pid):
+    if not _valid_pid(pid) or not _pid_alive(pid):
         return None
     return data
 
@@ -150,7 +183,7 @@ def serve_daemon(
     target_state = state_path or daemon_state_path()
     try:
         with bkt_osv.consult(config.proxy.osv) as osv_state:
-            snap = osv_state.snapshot if osv_state.status == "ok" else None
+            snap = resolve_osv_snapshot(osv_state)
             proxy_cfg = build_proxy_config(config, snap)
             server, _state, base_url = bkt_proxy.start_server(
                 proxy_cfg,
@@ -158,6 +191,17 @@ def serve_daemon(
                 port=port,
                 allow_non_loopback=config.proxy.allow_non_loopback,
             )
+
+            stop_started = threading.Event()
+
+            def _request_stop(_signum: int, _frame: Any) -> None:
+                if not stop_started.is_set():
+                    stop_started.set()
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+
+            signal.signal(signal.SIGTERM, _request_stop)
+            signal.signal(signal.SIGINT, _request_stop)
+
             bound_host, bound_port = server.server_address[:2]
             my_pid = os.getpid()
             write_private_json(
@@ -171,16 +215,6 @@ def serve_daemon(
                     "config_source": str(config.source) if config.source else None,
                 },
             )
-
-            stop_started = threading.Event()
-
-            def _request_stop(_signum: int, _frame: Any) -> None:
-                if not stop_started.is_set():
-                    stop_started.set()
-                    threading.Thread(target=server.shutdown, daemon=True).start()
-
-            signal.signal(signal.SIGTERM, _request_stop)
-            signal.signal(signal.SIGINT, _request_stop)
             try:
                 server.serve_forever()
             finally:
@@ -190,9 +224,31 @@ def serve_daemon(
                     with contextlib.suppress(OSError):
                         target_state.unlink(missing_ok=True)
             return 0
-    except (ValueError, bkt_cli.InputError, bkt_osv.SnapshotError, ConfigError) as exc:
+    except (OSError, ValueError, bkt_cli.InputError, bkt_osv.SnapshotError, ConfigError) as exc:
         print(f"hedgerow _serve: {exc}", file=sys.stderr)
         return 2
+
+
+@contextlib.contextmanager
+def _daemon_lock():
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    ensure_private_dir(state_dir())
+    lock_file = daemon_lock_path()
+    if lock_file.is_symlink():
+        raise ConfigError(f"refusing symlink daemon lock: {lock_file}")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_file, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def daemon_up(
@@ -202,76 +258,95 @@ def daemon_up(
     explicit_config: Path | None = None,
     allow_non_loopback: bool = False,
 ) -> tuple[int, str]:
-    target_state = daemon_state_path()
-    existing = read_daemon_state(target_state)
-    if existing is not None:
-        url = str(existing.get("url", ""))
-        if url and query_health(url) is not None:
-            return 0, f"hedgerow daemon already running at {url} (pid {existing['pid']})"
-
     bind_host = host if host is not None else config.proxy.host
     bind_port = port if port is not None else config.proxy.port
     allow_remote = allow_non_loopback or config.proxy.allow_non_loopback
     if not allow_remote and not bkt_proxy.is_loopback(bind_host):
         return 2, (f"refusing to bind non-loopback host {bind_host!r} without --allow-non-loopback")
 
-    ensure_private_dir(state_dir())
-    with contextlib.suppress(OSError):
-        target_state.unlink(missing_ok=True)
-
-    cmd = [
-        sys.executable,
-        "-m",
-        "hedgerow",
-        "_serve",
-        "--host",
-        bind_host,
-        "--port",
-        str(bind_port),
-    ]
-    if explicit_config is not None:
-        cmd.extend(["--config", str(explicit_config)])
-    elif config.source is not None:
-        cmd.extend(["--config", str(config.source)])
-    if allow_remote:
-        cmd.append("--allow-non-loopback")
-
-    log_path = daemon_log_path()
-    if log_path.is_symlink():
-        return 2, f"refusing symlink daemon log: {log_path}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    log_fd = os.open(log_path, flags, 0o600)
     try:
-        proc = subprocess.Popen(  # noqa: S603
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fd,
-            start_new_session=True,
-        )
-    finally:
-        os.close(log_fd)
+        lock_ctx = _daemon_lock()
+    except (OSError, ConfigError) as exc:
+        return 2, str(exc)
 
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            tail = ""
+    with lock_ctx:
+        target_state = daemon_state_path()
+        existing = read_daemon_state(target_state)
+        if existing is not None:
+            url = str(existing.get("url", ""))
+            if url and query_health(url) is not None:
+                return 0, f"hedgerow daemon already running at {url} (pid {existing['pid']})"
+
+        ensure_private_dir(state_dir())
+        with contextlib.suppress(OSError):
+            target_state.unlink(missing_ok=True)
+
+        cmd = [
+            sys.executable,
+            "-P",
+            "-m",
+            "hedgerow",
+            "_serve",
+            "--host",
+            bind_host,
+            "--port",
+            str(bind_port),
+        ]
+        if explicit_config is not None:
+            cmd.extend(["--config", str(explicit_config.expanduser().resolve())])
+        elif config.source is not None:
+            cmd.extend(["--config", str(config.source.resolve())])
+        if allow_remote:
+            cmd.append("--allow-non-loopback")
+
+        log_path = daemon_log_path()
+        if log_path.is_symlink():
+            return 2, f"refusing symlink daemon log: {log_path}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            log_fd = os.open(log_path, flags, 0o600)
+        except OSError as exc:
+            return 2, f"cannot open daemon log {log_path}: {exc}"
+        try:
+            proc = subprocess.Popen(  # noqa: S603
+                cmd,
+                cwd=str(state_dir()),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fd,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return 2, f"failed to spawn daemon: {exc}"
+        finally:
+            os.close(log_fd)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                tail = ""
+                with contextlib.suppress(OSError):
+                    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    tail = "\n".join(lines[-5:])
+                msg = f"hedgerow daemon failed to start (exit {rc})"
+                return 1, f"{msg}\n{tail}" if tail else msg
+            st = _read_raw_state(target_state)
+            if st and st.get("pid") == proc.pid:
+                url = str(st.get("url", ""))
+                if url and query_health(url, timeout=0.5) is not None:
+                    return 0, f"hedgerow daemon listening at {url} (pid {proc.pid})"
+            time.sleep(0.05)
+
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                tail = "\n".join(lines[-5:])
-            msg = f"hedgerow daemon failed to start (exit {rc})"
-            return 1, f"{msg}\n{tail}" if tail else msg
-        st = _read_raw_state(target_state)
-        if st and st.get("pid") == proc.pid:
-            url = str(st.get("url", ""))
-            if url and query_health(url, timeout=0.5) is not None:
-                return 0, f"hedgerow daemon listening at {url} (pid {proc.pid})"
-        time.sleep(0.05)
-
-    with contextlib.suppress(OSError):
-        proc.terminate()
-    return 1, f"hedgerow daemon timed out waiting for /healthz (see {log_path})"
+                proc.kill()
+                proc.wait(timeout=1.0)
+        return 1, f"hedgerow daemon timed out waiting for /healthz (see {log_path})"
 
 
 def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
@@ -280,10 +355,19 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
     if raw is None:
         return 0, "hedgerow daemon is not running"
     pid = raw.get("pid")
-    if not isinstance(pid, int) or not _pid_alive(pid):
+    if not _valid_pid(pid) or not _pid_alive(pid):
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)
         return 0, "hedgerow daemon is not running (cleaned stale state)"
+
+    url = str(raw.get("url", ""))
+    if not url or query_health(url, timeout=1.0) is None:
+        with contextlib.suppress(OSError):
+            target.unlink(missing_ok=True)
+        return (
+            0,
+            f"cleaned stale state for pid {pid} (did not answer as a hedgerow proxy; not killed)",
+        )
 
     try:
         os.kill(pid, signal.SIGTERM)
@@ -291,6 +375,8 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
         with contextlib.suppress(OSError):
             target.unlink(missing_ok=True)
         return 0, "hedgerow daemon is not running"
+    except PermissionError:
+        return 1, f"permission denied stopping hedgerow daemon (pid {pid})"
 
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -498,20 +584,25 @@ def render_shell_hook(shell: str) -> str:
             '  local url="${HEDGEROW_PROXY_URL:-}"',
             '  if [ -z "$url" ]; then',
             '    local state_file="${XDG_STATE_HOME:-$HOME/.local/state}/hedgerow/daemon.json"',
-            '    if [ -r "$state_file" ] && command -v python3 >/dev/null 2>&1; then',
-            "      url=$(python3 - \"$state_file\" <<'PY'",
+            '    if [ -r "$state_file" ] && [ ! -L "$state_file" ]'
+            " && command -v python3 >/dev/null 2>&1; then",
+            "      url=$(python3 -I - \"$state_file\" <<'PY'",
             "import json, os, sys, urllib.request",
             "try:",
-            "    if os.path.islink(sys.argv[1]):",
+            "    p = sys.argv[1]",
+            "    if os.path.islink(p):",
             "        raise SystemExit(0)",
-            "    d = json.load(open(sys.argv[1], encoding='utf-8'))",
-            "    pid = int(d.get('pid', 0))",
+            "    d = json.load(open(p, encoding='utf-8'))",
+            "    pid = d.get('pid')",
             "    u = str(d.get('url', '')).rstrip('/')",
-            "    if pid > 0 and u:",
+            "    if (",
+            "        isinstance(pid, int) and not isinstance(pid, bool) and pid > 0",
+            "        and u.startswith(('http://', 'https://'))",
+            "    ):",
             "        os.kill(pid, 0)",
             "        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))",
             "        with op.open(u + '/healthz', timeout=0.4) as r:",
-            "            if r.status == 200:",
+            "            if r.status == 200 and r.headers.get('X-Hedgerow-Proxy') == 'active':",
             "                print(u)",
             "except Exception:",
             "    pass",
@@ -553,23 +644,33 @@ def render_shell_hook(shell: str) -> str:
             '            set base_state "$HOME/.local/state"',
             "        end",
             '        set -l state_file "$base_state/hedgerow/daemon.json"',
-            '        if test -r "$state_file"; and command -q python3',
-            '            set url (python3 -c "import json,os,sys,urllib.request; '
+            '        if test -r "$state_file"; and not test -L "$state_file";'
+            " and command -q python3",
+            '            set url (python3 -I -c "import json,os,sys,urllib.request; '
             "p=sys.argv[1]; "
             "sys.exit(0) if os.path.islink(p) else None; "
-            "d=json.load(open(p)); pid=int(d.get('pid',0)); "
-            "u=str(d.get('url','')).rstrip('/'); os.kill(pid,0); "
+            "d=json.load(open(p,encoding='utf-8')); pid=d.get('pid'); "
+            "u=str(d.get('url','')).rstrip('/'); "
+            "ok=isinstance(pid,int) and not isinstance(pid,bool) and pid>0 "
+            "and u.startswith(('http://','https://')); "
+            "sys.exit(0) if not ok else None; os.kill(pid,0); "
             "op=urllib.request.build_opener(urllib.request.ProxyHandler({})); "
             "r=op.open(u+'/healthz',timeout=0.4); "
-            'print(u) if r.status==200 else None" "$state_file" 2>/dev/null)',
+            "print(u) if r.status==200 and r.headers.get('X-Hedgerow-Proxy')=='active' "
+            'else None" "$state_file" 2>/dev/null)',
             "        end",
             "    end",
             '    if test -n "$url"',
             '        set -l clean (string trim -r -c / "$url")',
-            '        env PIP_INDEX_URL="$clean/pypi/" UV_DEFAULT_INDEX="$clean/pypi/" '
-            'npm_config_registry="$clean/npm/" YARN_NPM_REGISTRY_SERVER="$clean/npm/" '
-            'HF_ENDPOINT="$clean/hf" HF_HUB_DISABLE_XET=1 '
-            "command $tool $rest",
+            "        begin",
+            '            set -lx PIP_INDEX_URL "$clean/pypi/"',
+            '            set -lx UV_DEFAULT_INDEX "$clean/pypi/"',
+            '            set -lx npm_config_registry "$clean/npm/"',
+            '            set -lx YARN_NPM_REGISTRY_SERVER "$clean/npm/"',
+            '            set -lx HF_ENDPOINT "$clean/hf"',
+            "            set -lx HF_HUB_DISABLE_XET 1",
+            "            command $tool $rest",
+            "        end",
             "    else",
             "        hedgerow run -- $tool $rest",
             "    end",
@@ -624,6 +725,9 @@ def cache_clear(config: HedgerowConfig) -> dict[str, Any]:
         return {"path": str(target), "removed_files": 0, "freed_bytes": 0}
     if not target.is_dir():
         raise ConfigError(f"cache path is not a directory: {target}")
+    resolved = target.resolve()
+    if resolved in (Path.home().resolve(), Path("/").resolve()):
+        raise ConfigError(f"refusing to clear unsafe cache path: {target}")
     removed = 0
     freed = 0
     for root, dirs, files in os.walk(target, topdown=False, followlinks=False):
