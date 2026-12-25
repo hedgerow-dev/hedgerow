@@ -199,9 +199,10 @@ def audit_repo(
 
     allow: list[dict[str, str]] = []
     ack: list[dict[str, str]] = []
-    if config.proxy.allowlist is not None:
+    allowlist_path = config.proxy.effective_allowlist(use_default=not config.no_config)
+    if allowlist_path is not None:
         try:
-            allow, ack = bkt_cli._load_allowlist_file(config.proxy.allowlist)
+            allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
         except bkt_cli.InputError as exc:
             raise AuditError(str(exc)) from exc
 

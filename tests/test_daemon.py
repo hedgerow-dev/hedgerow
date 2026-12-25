@@ -949,3 +949,37 @@ def test_powershell_hook_windows_appdata_fallback_and_read_raw_state_symlink(tmp
     link.symlink_to(real)
     assert daemon_mod._read_raw_state(real) is not None
     assert daemon_mod._read_raw_state(link) is None
+
+
+def test_build_proxy_config_loads_default_allowlist_and_respects_no_config_and_symlink(
+    monkeypatch, tmp_path
+):
+    from hedgerow import config as config_mod
+    from hedgerow.allow import DEFAULT_ALLOWLIST_NAME, add_allow_entry
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    default_allow = config_mod.config_dir() / DEFAULT_ALLOWLIST_NAME
+    add_allow_entry(
+        default_allow,
+        rule="BKT-PTH-001",
+        package="demo-pkg",
+        reason="reviewed locally",
+    )
+
+    # Default config loads config_dir()/buckthorn-allow.json even when proxy.allowlist is unset.
+    cfg = load_config()
+    assert cfg.no_config is False
+    proxy_cfg = daemon_mod.build_proxy_config(cfg, osv_snapshot=None)
+    assert any(e.get("package") == "demo-pkg" for e in proxy_cfg.allow_entries)
+
+    # no_config=True ignores the ambient user allowlist.
+    no_cfg = load_config(no_config=True)
+    assert no_cfg.no_config is True
+    no_cfg_proxy = daemon_mod.build_proxy_config(no_cfg, osv_snapshot=None)
+    assert no_cfg_proxy.allow_entries == []
+
+    # Symlinked default allowlist is refused.
+    real_allow = tmp_path / "real-allow.json"
+    default_allow.replace(real_allow)
+    default_allow.symlink_to(real_allow)
+    assert cfg.proxy.effective_allowlist(use_default=True) is None

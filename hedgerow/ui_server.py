@@ -1322,7 +1322,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "offline must be a boolean"})
                 return
             try:
-                _rc, report = audit_repo(resolved, HedgerowConfig(), offline=raw_offline)
+                _rc, report = audit_repo(
+                    resolved, HedgerowConfig(no_config=True), offline=raw_offline
+                )
             except AuditError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return

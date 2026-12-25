@@ -284,8 +284,9 @@ def build_proxy_config(
     min_age_s = int(bkt_lock.parse_min_age(ps.min_age)) if ps.min_age else 0
     allow: list[dict[str, str]] = []
     ack: list[dict[str, str]] = []
-    if ps.allowlist is not None:
-        allow, ack = bkt_cli._load_allowlist_file(ps.allowlist)
+    allowlist_path = ps.effective_allowlist(use_default=not config.no_config)
+    if allowlist_path is not None:
+        allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
     kwargs: dict[str, Any] = {
         "pypi_upstream": ps.pypi_upstream,
         "npm_upstream": ps.npm_upstream,
