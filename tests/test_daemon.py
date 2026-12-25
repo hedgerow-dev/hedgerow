@@ -360,10 +360,12 @@ def test_shell_status_json_and_symlink_safety(monkeypatch, tmp_path, capsys):
 
     data = collect_shell_status(home=fake_home)
     by_id = {t["id"]: t for t in data["targets"]}
-    assert set(by_id) == {"zsh", "bash", "fish", "claude-code"}
+    assert set(by_id) == {"zsh", "bash", "fish", "powershell", "claude-code"}
     assert by_id["zsh"]["kind"] == "shell"
     assert by_id["zsh"]["status"] == "connected"
     assert by_id["bash"]["status"] != "connected"
+    assert by_id["powershell"]["name"] == "PowerShell"
+    assert by_id["powershell"]["kind"] == "shell"
     assert by_id["claude-code"]["kind"] == "agent"
     assert by_id["claude-code"]["status"] == "connected"
 
@@ -716,3 +718,234 @@ def test_real_daemon_nonce_when_supported(monkeypatch, tmp_path, capsys):
         assert "nonce" not in json.loads(status_text)["daemon"]
     finally:
         main(["down"])
+
+
+def test_shell_hook_powershell_hardening_and_syntax(capsys):
+    assert main(["shell-hook", "powershell"]) == 0
+    script = capsys.readouterr().out
+    for tool in ("pip", "pip3", "uv", "npm", "pnpm", "yarn", "npx"):
+        assert f'function {tool} {{ _hedgerow_wrap "{tool}" @args }}' in script
+    assert "HEDGEROW_BYPASS" in script
+    assert "PAUSED" in script
+    assert "X-Hedgerow-Nonce" in script
+    assert "X-Hedgerow-Proxy" in script
+    assert "Get-Command -Name $tool -CommandType Application" in script
+    assert "LOCALAPPDATA" in script
+    assert "XDG_STATE_HOME" in script
+    assert "ReparsePoint" in script
+    assert "finally {" in script
+    assert "hedgerow run -- $tool @rest" in script
+    for var in BYPASS_ENV_VARS:
+        assert f'"{var}"' in script
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        res = subprocess.run(
+            [
+                pwsh,
+                "-NoProfile",
+                "-Command",
+                "$e=$null; $t=$null; "
+                "$s=[Console]::In.ReadToEnd(); "
+                "[void][System.Management.Automation.Language.Parser]::ParseInput("
+                "$s,[ref]$t,[ref]$e); "
+                "if ($e.Count -gt 0) { $e | ForEach-Object { Write-Error $_ }; exit 1 }",
+            ],
+            input=script,
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode == 0, res.stderr
+
+
+def test_shell_install_powershell_crlf_idempotent_and_symlink(monkeypatch, tmp_path, capsys):
+    profile = tmp_path / "Microsoft.PowerShell_profile.ps1"
+    monkeypatch.setenv("PROFILE", str(profile))
+
+    # Dry-run shows diff and honors $PROFILE without writing.
+    assert main(["shell-install", "powershell", "--dry-run"]) == 0
+    diff = capsys.readouterr().out
+    assert "# >>> hedgerow >>>" in diff
+    assert "Invoke-Expression (hedgerow shell-hook powershell | Out-String)" in diff
+    assert not profile.exists()
+
+    # Install writes fenced PowerShell hook.
+    assert main(["shell-install", "powershell"]) == 0
+    content = profile.read_text(encoding="utf-8")
+    assert "# >>> hedgerow >>>" in content
+    assert "Invoke-Expression (hedgerow shell-hook powershell | Out-String)" in content
+    assert "# <<< hedgerow <<<" in content
+    capsys.readouterr()
+
+    # Idempotent re-run.
+    assert main(["shell-install", "powershell"]) == 0
+    assert "already installed" in capsys.readouterr().out
+    assert profile.read_text(encoding="utf-8") == content
+
+    # CRLF preservation across install and uninstall.
+    crlf_ps = tmp_path / "crlf_profile.ps1"
+    crlf_ps.write_bytes(b"$env:FOO = '1'\r\n")
+    assert main(["shell-install", "powershell", "--path", str(crlf_ps)]) == 0
+    raw = crlf_ps.read_bytes()
+    assert b"\r\n# >>> hedgerow >>>\r\n" in raw
+    assert b"\n" not in raw.replace(b"\r\n", b"")
+    assert main(["shell-install", "powershell", "--uninstall", "--path", str(crlf_ps)]) == 0
+    raw_after = crlf_ps.read_bytes()
+    assert b"# >>> hedgerow >>>" not in raw_after
+    assert b"\n" not in raw_after.replace(b"\r\n", b"")
+    capsys.readouterr()
+
+    # Symlink target is refused.
+    real_ps = tmp_path / "real.ps1"
+    real_ps.write_text("", encoding="utf-8")
+    link_ps = tmp_path / "link.ps1"
+    link_ps.symlink_to(real_ps)
+    assert main(["shell-install", "powershell", "--path", str(link_ps)]) == 2
+    assert "refusing symlink" in capsys.readouterr().err
+
+
+def test_xdg_windows_appdata_fallback(monkeypatch, tmp_path):
+    from pathlib import PosixPath
+
+    from hedgerow import config as config_mod
+
+    monkeypatch.setattr(config_mod, "Path", PosixPath)
+    monkeypatch.setattr(config_mod.os, "name", "nt")
+    for var in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    roaming = tmp_path / "Roaming"
+    local = tmp_path / "Local"
+    monkeypatch.setenv("APPDATA", str(roaming))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    assert config_mod.config_dir() == roaming / "hedgerow"
+    assert config_mod.cache_dir() == local / "hedgerow"
+    assert config_mod.state_dir() == local / "hedgerow"
+
+    # Explicit XDG_* still overrides Windows defaults.
+    custom_cfg = tmp_path / "custom_cfg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_cfg))
+    assert config_mod.config_dir() == custom_cfg / "hedgerow"
+
+    # Without APPDATA/LOCALAPPDATA, falls back under Path.home()/AppData/*.
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("APPDATA", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(PosixPath, "home", lambda: fake_home)
+    assert config_mod.config_dir() == fake_home / "AppData/Roaming" / "hedgerow"
+    assert config_mod.cache_dir() == fake_home / "AppData/Local" / "hedgerow"
+    assert config_mod.state_dir() == fake_home / "AppData/Local" / "hedgerow"
+
+
+def test_daemon_up_uses_creationflags_on_windows(monkeypatch, tmp_path):
+    import contextlib
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    cfg = load_config(no_config=True)
+    state_root = tmp_path / "state" / "hedgerow"
+    state_root.mkdir(parents=True, exist_ok=True)
+    captured: dict[str, object] = {}
+
+    class FakeProc:
+        pid = 12345
+
+        def poll(self):
+            return 1
+
+    def fake_popen(cmd, **kwargs):
+        captured["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(daemon_mod, "state_dir", lambda: state_root)
+    monkeypatch.setattr(daemon_mod, "daemon_state_path", lambda: state_root / "daemon.json")
+    monkeypatch.setattr(daemon_mod, "daemon_log_path", lambda: state_root / "daemon.log")
+    monkeypatch.setattr(daemon_mod.os, "name", "nt")
+    monkeypatch.setattr(daemon_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(daemon_mod.subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    monkeypatch.setattr(daemon_mod.subprocess, "DETACHED_PROCESS", 0x8, raising=False)
+    monkeypatch.setattr(daemon_mod, "_daemon_lock", contextlib.nullcontext)
+    monkeypatch.setattr(
+        daemon_mod, "ensure_private_dir", lambda p: p.mkdir(parents=True, exist_ok=True)
+    )
+
+    rc, _ = daemon_mod.daemon_up(cfg, port=0)
+    assert rc == 1
+    assert "creationflags" in captured["kwargs"]
+    assert captured["kwargs"]["creationflags"] == (0x200 | 0x8)
+    assert "start_new_session" not in captured["kwargs"]
+
+
+def test_pid_alive_windows_uses_win32_api_not_os_kill(monkeypatch):
+    import ctypes
+    import types
+
+    closed: list[int] = []
+    state = {"handle": 123, "exit_code": 259, "get_ok": 1, "last_err": 0}
+
+    class _FakeKernel32:
+        class OpenProcess:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, access: int, inherit: bool, pid: int) -> int:
+                assert access == 0x1000
+                assert inherit is False
+                return state["handle"]
+
+        class GetExitCodeProcess:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, handle: int, out_ptr: object) -> int:
+                if state["get_ok"]:
+                    ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = state["exit_code"]
+                return state["get_ok"]
+
+        class CloseHandle:
+            argtypes = None
+
+            def __new__(cls, handle: int) -> int:
+                closed.append(handle)
+                return 1
+
+        @staticmethod
+        def GetLastError() -> int:
+            return state["last_err"]
+
+    def _boom_kill(_pid: int, _sig: int) -> None:
+        raise AssertionError("os.kill must not be called on Windows")
+
+    monkeypatch.setattr(daemon_mod.os, "name", "nt")
+    monkeypatch.setattr(daemon_mod.os, "kill", _boom_kill)
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(kernel32=_FakeKernel32()), raising=False
+    )
+
+    assert daemon_mod._pid_alive(4242) is True
+    assert closed == [123]
+
+    state["exit_code"] = 0
+    assert daemon_mod._pid_alive(4242) is False
+    assert closed == [123, 123]
+
+    state["handle"] = 0
+    state["last_err"] = 5
+    assert daemon_mod._pid_alive(4242) is True
+
+    state["last_err"] = 87
+    assert daemon_mod._pid_alive(4242) is False
+
+
+def test_powershell_hook_windows_appdata_fallback_and_read_raw_state_symlink(tmp_path, capsys):
+    assert main(["shell-hook", "powershell"]) == 0
+    script = capsys.readouterr().out
+    assert '$IsWindows -or ($env:OS -eq "Windows_NT")' in script
+    assert 'Join-Path $HOME "AppData\\Local"' in script
+
+    real = tmp_path / "real.json"
+    real.write_text(
+        json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:8787"}), encoding="utf-8"
+    )
+    link = tmp_path / "daemon.json"
+    link.symlink_to(real)
+    assert daemon_mod._read_raw_state(real) is not None
+    assert daemon_mod._read_raw_state(link) is None
