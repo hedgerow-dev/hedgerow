@@ -8,6 +8,7 @@ const state = {
   activeTab: "overview",
   status: null,
   lastAuditPath: "",
+  lastAuditOffline: true,
   lastAuditReport: null,
   lastDoctor: null,
   modalContext: null,
@@ -753,7 +754,7 @@ async function handleFileScan(file) {
           el(
             "tr",
             null,
-            el("td", { className: "mono", text: r.rule_id }),
+            el("td", { className: "mono col-nowrap", text: r.rule_id }),
             el("td", null, el("span", { className: "badge", text: r.severity })),
             el("td", { className: "mono", text: r.member || "" }),
             el("td", { text: r.message || "" })
@@ -781,11 +782,15 @@ async function handleFolderAudit(evt) {
   clearNode(panel);
   panel.hidden = false;
   panel.appendChild(el("div", { className: "meta-text", text: `Auditing ${path}...` }));
+  const onlineCheck = document.getElementById("audit-online-check");
+  const offline = !(onlineCheck && onlineCheck.checked);
   try {
-    const report = await apiPost("/api/audit", { path, format: "json" });
+    const report = await apiPost("/api/audit", { path, format: "json", offline });
     state.lastAuditPath = path;
+    state.lastAuditOffline = offline;
     state.lastAuditReport = report;
     sarifBtn.disabled = false;
+    const findingsCount = (report.findings || []).length;
     clearNode(panel);
     panel.appendChild(
       el(
@@ -799,7 +804,7 @@ async function handleFolderAudit(evt) {
         ),
         el("span", {
           className: "meta-text tabular",
-          text: `${(report.findings || []).length} findings`,
+          text: `${findingsCount} ${findingsCount === 1 ? "finding" : "findings"}`,
         })
       )
     );
@@ -826,9 +831,9 @@ async function handleFolderAudit(evt) {
           el(
             "tr",
             null,
-            el("td", { className: "mono", text: f.rule_id }),
+            el("td", { className: "mono col-nowrap", text: f.rule_id }),
             el("td", null, el("span", { className: "badge", text: f.coverage_gap ? "gap" : f.severity })),
-            el("td", { className: "mono", text: f.target || "" }),
+            el("td", { className: "mono col-nowrap", text: f.target || "" }),
             el("td", { text: f.message || "" })
           )
         );
@@ -837,6 +842,12 @@ async function handleFolderAudit(evt) {
       panel.appendChild(table);
     } else {
       panel.appendChild(el("p", { className: "meta-text", text: "No findings reported." }));
+    }
+    if (report.skipped && report.skipped.length > 0) {
+      const skippedText = report.skipped
+        .map((s) => (s.reason ? `${s.target} (${s.reason})` : s.target))
+        .join(", ");
+      panel.appendChild(el("p", { className: "meta-text", text: `Skipped: ${skippedText}` }));
     }
   } catch (err) {
     sarifBtn.disabled = true;
@@ -848,7 +859,11 @@ async function handleFolderAudit(evt) {
 async function exportSarif() {
   if (!state.lastAuditPath) return;
   try {
-    const sarif = await apiPost("/api/audit", { path: state.lastAuditPath, format: "sarif" });
+    const sarif = await apiPost("/api/audit", {
+      path: state.lastAuditPath,
+      format: "sarif",
+      offline: state.lastAuditOffline,
+    });
     downloadBlob("hedgerow-audit.sarif", JSON.stringify(sarif, null, 2), "application/json");
   } catch (err) {
     showToast(err.message, "error");

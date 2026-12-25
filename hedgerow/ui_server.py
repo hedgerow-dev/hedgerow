@@ -1317,8 +1317,12 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if resolved == resolved.parent or resolved == Path("/"):
                 self._send_json(400, {"error": "refusing to audit filesystem root"})
                 return
+            raw_offline = body.get("offline", True)
+            if not isinstance(raw_offline, bool):
+                self._send_json(400, {"error": "offline must be a boolean"})
+                return
             try:
-                _rc, report = audit_repo(resolved, HedgerowConfig(), offline=True)
+                _rc, report = audit_repo(resolved, HedgerowConfig(), offline=raw_offline)
             except AuditError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return

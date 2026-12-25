@@ -533,6 +533,19 @@ body {
   align-items: center;
 }
 
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.col-nowrap {
+  white-space: nowrap;
+}
+
 .result-panel {
   margin-top: 14px;
   padding: 14px;

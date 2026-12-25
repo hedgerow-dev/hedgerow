@@ -115,10 +115,14 @@
         <div class="card">
           <div class="card-header">
             <h2 class="card-title">Audit a Local Folder</h2>
-            <span class="meta-text">Always runs with no repo config and offline mode</span>
+            <span class="meta-text">Ignores repo hedgerow.toml; offline by default</span>
           </div>
           <form id="audit-form" class="inline-form">
             <input type="text" id="audit-path-input" class="text-input" placeholder="/path/to/repo" autocomplete="off">
+            <label class="inline-check">
+              <input type="checkbox" id="audit-online-check">
+              Include lockfiles &amp; MCP (online)
+            </label>
             <button type="submit" class="btn btn-primary" id="audit-run-btn">Audit Folder</button>
             <button type="button" class="btn btn-secondary" id="audit-sarif-btn" disabled>Export SARIF</button>
           </form>
