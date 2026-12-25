@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 - 2026-12-25
+
+- Requires Buckthorn 0.6.2, which serves PEP 658 `.whl.metadata` requests. With 0.1.0, `hedgerow run -- uv pip install ...` failed against real PyPI with HTTP 403.
+- Release checklist now includes a smoke test against live PyPI and npm before tagging.
+
 ## 0.1.0 - 2026-12-25
 
 - Initial release of `hedgerow`, unifying Buckthorn (`>=0.6.1`) and Hayward (`>=1.20.0`) under one zero-telemetry CLI.
