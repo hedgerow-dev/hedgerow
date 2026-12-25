@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hedgerow"
+version = "0.1.0"
+description = "Unified local proxy, package checker, and model load guard wrapping Buckthorn and Hayward."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Hedgerow", email = "hello@hedgerow.dev" }]
+keywords = [
+    "security",
+    "supply-chain",
+    "ml-security",
+    "model-scanner",
+    "proxy",
+    "pypi",
+    "npm",
+    "huggingface",
+    "pickle",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+]
+dependencies = ["buckthorn>=0.6.0", "hayward>=1.20.0"]
+
+[project.urls]
+Homepage = "https://hedgerow.dev"
+Source = "https://github.com/hedgerow-dev/hedgerow"
+Issues = "https://github.com/hedgerow-dev/hedgerow/issues"
+
+[project.scripts]
+hedgerow = "hedgerow.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0,<9.0", "ruff>=0.4,<1.0"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/hedgerow", "/tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B011"]
