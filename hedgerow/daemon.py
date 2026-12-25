@@ -580,3 +580,67 @@ def render_shell_hook(shell: str) -> str:
         return "\n".join(lines) + "\n"
 
     raise ValueError(f"unsupported shell: {shell}")
+
+
+def cache_status(config: HedgerowConfig) -> dict[str, Any]:
+    target = config.proxy.effective_cache_dir()
+    if target is None:
+        return {"enabled": False, "path": None, "exists": False, "files": 0, "bytes": 0}
+    if target.is_symlink():
+        raise ConfigError(f"refusing symlink cache directory: {target}")
+    if not target.exists():
+        return {"enabled": True, "path": str(target), "exists": False, "files": 0, "bytes": 0}
+    if not target.is_dir():
+        raise ConfigError(f"cache path is not a directory: {target}")
+    file_count = 0
+    total_bytes = 0
+    for root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = [d for d in dirs if not Path(root, d).is_symlink()]
+        for name in files:
+            p = Path(root, name)
+            if p.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    file_count += 1
+                    total_bytes += st.st_size
+    return {
+        "enabled": True,
+        "path": str(target),
+        "exists": True,
+        "files": file_count,
+        "bytes": total_bytes,
+    }
+
+
+def cache_clear(config: HedgerowConfig) -> dict[str, Any]:
+    target = config.proxy.effective_cache_dir()
+    if target is None:
+        return {"path": None, "removed_files": 0, "freed_bytes": 0}
+    if target.is_symlink():
+        raise ConfigError(f"refusing symlink cache directory: {target}")
+    if not target.exists():
+        return {"path": str(target), "removed_files": 0, "freed_bytes": 0}
+    if not target.is_dir():
+        raise ConfigError(f"cache path is not a directory: {target}")
+    removed = 0
+    freed = 0
+    for root, dirs, files in os.walk(target, topdown=False, followlinks=False):
+        for name in files:
+            p = Path(root, name)
+            if p.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    p.unlink()
+                    removed += 1
+                    freed += st.st_size
+        for d in dirs:
+            dp = Path(root, d)
+            if dp.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                dp.rmdir()
+    return {"path": str(target), "removed_files": removed, "freed_bytes": freed}

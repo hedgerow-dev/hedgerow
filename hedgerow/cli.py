@@ -1,8 +1,8 @@
 """Unified CLI wrapping Buckthorn and Hayward.
 
 hedgerow run [flags] -- <command...>
-hedgerow up | down | status | doctor | shell-hook | config | log
-hedgerow proxy | check | diff | env | init | osv | guard | hook | hf | mcp ...
+hedgerow init | audit | cache | up | down | status | doctor | shell-hook | config | log
+hedgerow proxy | check | diff | env | osv | guard | hook | hf | mcp ...
 hedgerow scan | hub | verify | receipt | lock ...
 """
 
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from hedgerow import __version__
+from hedgerow.audit import AuditError, audit_repo, render_sarif, render_text
 from hedgerow.config import (
     FAIL_ON_CHOICES,
     MODE_CHOICES,
@@ -39,6 +40,8 @@ from hedgerow.config import (
 from hedgerow.daemon import (
     BYPASS_ENV_VARS,
     build_proxy_config,
+    cache_clear,
+    cache_status,
     collect_status,
     daemon_down,
     daemon_up,
@@ -70,6 +73,8 @@ Unified local proxy, package checker, and model load guard.
 commands:
   run         run a command with Buckthorn's proxy and Hayward's load guard
   init        set up hedgerow.toml, Buckthorn CI/pre-commit, and optional Claude hook
+  audit       scan lockfiles, MCP configs, and model files in one report
+  cache       show or clear the clean artifact proxy cache
   up          start the background localhost proxy daemon
   down        stop the background localhost proxy daemon
   status      show daemon, OSV snapshot, and config status
@@ -635,6 +640,89 @@ def _cmd_init(argv: list[str]) -> int:
     return rc
 
 
+def _cmd_audit(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="hedgerow audit",
+        description="Scan model files, lockfiles, and MCP configs in one report.",
+    )
+    parser.add_argument("target", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text")
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--offline", action="store_true", help="skip network lockfile/MCP checks")
+    parser.add_argument("--no-models", action="store_true", help="skip Hayward model scans")
+    parser.add_argument("--no-lockfiles", action="store_true", help="skip Buckthorn lockfiles")
+    parser.add_argument("--no-mcp", action="store_true", help="skip Buckthorn MCP configs")
+    parser.add_argument("--fail-on", choices=FAIL_ON_CHOICES, default="low")
+    parser.add_argument("--fail-on-coverage", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config, cwd=args.target if args.target.is_dir() else None)
+        rc, report = audit_repo(
+            args.target,
+            cfg,
+            offline=args.offline,
+            include_models=not args.no_models,
+            include_lockfiles=not args.no_lockfiles,
+            include_mcp=not args.no_mcp,
+            fail_on=args.fail_on,
+            fail_on_coverage=args.fail_on_coverage,
+        )
+    except (ConfigError, AuditError) as exc:
+        print(f"hedgerow audit: {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "text":
+        rendered = render_text(report)
+    elif args.format == "json":
+        rendered = json.dumps(report, indent=2) + "\n"
+    else:
+        rendered = json.dumps(render_sarif(report), indent=2) + "\n"
+
+    if args.output is not None:
+        try:
+            write_private_text(args.output, rendered, force=True, mode=0o644)
+        except (ConfigError, OSError) as exc:
+            print(f"hedgerow audit: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {args.output}")
+    else:
+        print(rendered, end="")
+    return rc
+
+
+def _cmd_cache(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow cache")
+    sub = parser.add_subparsers(dest="action", required=True)
+    status_p = sub.add_parser("status", help="show clean proxy cache size")
+    status_p.add_argument("--config", type=Path, default=None)
+    status_p.add_argument("--json", action="store_true")
+    clear_p = sub.add_parser("clear", help="remove cached clean artifacts")
+    clear_p.add_argument("--config", type=Path, default=None)
+    clear_p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+        data = cache_status(cfg) if args.action == "status" else cache_clear(cfg)
+    except ConfigError as exc:
+        print(f"hedgerow cache {args.action}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if args.action == "status":
+        if not data["enabled"]:
+            print("cache: disabled")
+        else:
+            print(f"cache: {data['path']} ({data['files']} files, {data['bytes']} bytes)")
+    else:
+        print(
+            f"cleared {data['removed_files']} file(s), freed {data['freed_bytes']} bytes "
+            f"from {data['path']}"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else list(argv)
     if not args_list:
@@ -651,6 +739,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run(rest)
     if head == "init":
         return _cmd_init(rest)
+    if head == "audit":
+        return _cmd_audit(rest)
+    if head == "cache":
+        return _cmd_cache(rest)
     if head == "up":
         return _cmd_up(rest)
     if head == "down":

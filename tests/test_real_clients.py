@@ -4,8 +4,12 @@ import base64
 import hashlib
 import io
 import json
+import os
+import pickle
 import shutil
+import struct
 import subprocess
+import sys
 import tarfile
 import threading
 import zipfile
@@ -332,3 +336,103 @@ def test_real_zsh_shell_hook_routes_to_live_daemon_and_respects_bypass(
         assert "HF_ENDPOINT" not in bypass_env
     finally:
         main(["down"])
+
+
+def _start_mock_hf():
+    class Exploit:
+        def __reduce__(self):
+            return (os.system, ("echo pwned-hf",))
+
+    evil_pkl = pickle.dumps(Exploit())
+    header = json.dumps({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+    clean_st = struct.pack("<Q", len(header)) + header + b"\x00" * 8
+    clean_cfg = b'{"model_type":"gpt2"}'
+    evil_py = b'import os\nos.system("id")\n'
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args):  # noqa: A002
+            return
+
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_address[1]}"
+            if self.path == "/org/demo/resolve/main/config.json":
+                self._redirect(307, "/api/resolve-cache/org/demo/abc/config.json")
+            elif self.path == "/api/resolve-cache/org/demo/abc/config.json":
+                self._reply(200, clean_cfg, "application/json")
+            elif self.path == "/org/demo/resolve/main/model.safetensors":
+                self._redirect(302, f"{base}/cdn/model.safetensors")
+            elif self.path == "/cdn/model.safetensors":
+                self._reply(200, clean_st, "application/octet-stream")
+            elif self.path == "/org/demo/resolve/main/pytorch_model.bin":
+                self._reply(200, evil_pkl, "application/octet-stream")
+            elif self.path == "/org/demo/resolve/main/modeling_evil.py":
+                self._reply(200, evil_py, "text/plain")
+            else:
+                self._reply(404, b"not found", "text/plain")
+
+        def _redirect(self, code: int, location: str) -> None:
+            self.send_response(code)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _reply(self, status: int, body: bytes, ctype: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def test_real_hf_hub_proxy_allows_clean_and_blocks_malicious_model_and_remote_code(
+    monkeypatch, tmp_path, capsys
+):
+    _isolate_xdg(monkeypatch, tmp_path)
+    server, thread, mock_hf = _start_mock_hf()
+    out_file = tmp_path / "hf.json"
+    code = f"""
+import json, os, urllib.error, urllib.request
+hf = os.environ["HF_ENDPOINT"]
+def fetch(path):
+    try:
+        with urllib.request.urlopen(hf + path, timeout=5) as r:
+            return r.status, r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+results = {{
+    "config": fetch("/org/demo/resolve/main/config.json"),
+    "safetensors": fetch("/org/demo/resolve/main/model.safetensors")[0],
+    "evil_bin": fetch("/org/demo/resolve/main/pytorch_model.bin"),
+    "evil_py": fetch("/org/demo/resolve/main/modeling_evil.py"),
+}}
+json.dump(results, open({str(out_file)!r}, "w"))
+"""
+    try:
+        assert (
+            main(["run", "--hf-upstream", mock_hf, "--no-osv", "--", sys.executable, "-c", code])
+            == 0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["config"][0] == 200
+    assert data["safetensors"] == 200
+    assert data["evil_bin"][0] == 403
+    assert "Buckthorn proxy" in data["evil_bin"][1]
+    assert data["evil_py"][0] == 403
+    assert "Buckthorn proxy" in data["evil_py"][1]
+
+    stderr = capsys.readouterr().err
+    assert "hedgerow: 2 scanned, 0 cached, 2 blocked" in stderr
+    assert main(["log", "--json"]) == 0
+    events = json.loads(capsys.readouterr().out)
+    assert events[-1]["counts"]["clean_scans"] == 2
+    assert events[-1]["counts"]["blocked_flagged"] == 2
