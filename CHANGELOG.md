@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3 - 2026-12-25
+
+- Requires Buckthorn 0.6.4 (optional `ProxyConfig.auth_nonce` enforcing `X-Hedgerow-Nonce` on `/healthz` and `/events`).
+- Generates a per-daemon `secrets.token_urlsafe(24)` nonce in `0o600` `daemon.json`, validates `X-Hedgerow-Nonce` via `hmac.compare_digest` in `query_health` and `_HOOK_PROBE_PY`, and keeps the nonce out of `hedgerow status --json`.
+- Prints a reload hint on stderr after `hedgerow allow add|ack|remove` and `hedgerow config set` when a daemon is running.
+- In `Hedgerow.app`: reads the daemon nonce via `O_NOFOLLOW` + `fstat`, enforces constant-time `X-Hedgerow-Nonce` checks on loopback polls, verifies executable ownership and non-group/world-writable modes before invoking `hedgerow` or `uv`, pins `uv tool install` to the app version, and neutralizes trimmed leading whitespace/newline CSV formula prefixes.
+
 ## 0.1.2 - 2026-12-25
 
 - Requires Buckthorn 0.6.3 (loopback `/events` ring buffer, DNS-rebinding/CSRF/security-header hardening, unscanned `/hf/` attachment forcing, concurrency cap, and socket timeout).
