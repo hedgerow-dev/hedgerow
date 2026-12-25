@@ -390,7 +390,10 @@ def test_shell_install_preserves_no_trailing_newline_unicode_crlf_and_mode(tmp_p
         assert stat.S_IMODE(profile.stat().st_mode) == 0o600
 
 
-def test_collect_shell_status_handles_corrupt_json_and_symlinks(tmp_path):
+def test_collect_shell_status_handles_corrupt_json_and_symlinks(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("zsh", "bash") else None
+    )
     home = tmp_path / "home"
     home.mkdir()
     outside_rc = tmp_path / "outside.zshrc"
