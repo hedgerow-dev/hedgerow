@@ -115,3 +115,29 @@ def test_allow_rejects_bad_entries_and_symlinks(tmp_path):
     link.symlink_to(outside)
     with pytest.raises(ConfigError, match="symlink"):
         add_allow_entry(link, rule="BKT-EXFIL-003", package="demo", reason="no")
+
+
+def test_allow_default_path_uses_config_dir(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    assert (
+        main(
+            [
+                "allow",
+                "add",
+                "--rule",
+                "BKT-EXFIL-003",
+                "--package",
+                "demo",
+                "--reason",
+                "default location check",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert not (other_cwd / "buckthorn-allow.json").exists()
+    expected = tmp_path / "cfg" / "hedgerow" / "buckthorn-allow.json"
+    assert expected.is_file()

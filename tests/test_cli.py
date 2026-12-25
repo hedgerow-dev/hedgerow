@@ -470,3 +470,163 @@ def test_action_yml_and_version_consistency():
     action = (root / "action.yml").read_text(encoding="utf-8")
     for script in re.findall(r"run: \|\n((?:        .*\n|\n)*)", action):
         assert "${{" not in script
+
+
+def test_config_set_valid_invalid_and_symlink(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+    user_cfg = tmp_path / "cfg" / "hedgerow" / "config.toml"
+
+    # Setting creates config.toml with 0600 inside XDG_CONFIG_HOME.
+    assert main(["config", "set", "proxy.min_age", "3d"]) == 0
+    assert user_cfg.is_file()
+    if os.name != "nt":
+        assert (user_cfg.stat().st_mode & 0o777) == 0o600
+    assert main(["config", "set", "proxy.osv", "true"]) == 0
+    assert main(["config", "set", "proxy.cache_enabled", "false"]) == 0
+    assert main(["config", "set", "guard.mode", "warn"]) == 0
+    assert main(["config", "set", "guard.fail_on", "medium"]) == 0
+    assert main(["config", "set", "guard.strict", "true"]) == 0
+    assert main(["config", "set", "guard.vet_remote_code", "false"]) == 0
+    assert main(["config", "set", "guard.remote_code", "org/a, org/b"]) == 0
+    capsys.readouterr()
+
+    assert main(["config", "show", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["proxy"]["min_age"] == "3d"
+    assert shown["proxy"]["osv"] is True
+    assert shown["proxy"]["cache_enabled"] is False
+    assert shown["guard"]["mode"] == "warn"
+    assert shown["guard"]["fail_on"] == "medium"
+    assert shown["guard"]["strict"] is True
+    assert shown["guard"]["vet_remote_code"] is False
+    assert shown["guard"]["remote_code"] == ["org/a", "org/b"]
+
+    # Control char DEL (\x7f) is escaped cleanly and round-trips through TOML.
+    assert main(["config", "set", "guard.remote_code", "org/a\x7fb"]) == 0
+    capsys.readouterr()
+    assert main(["config", "show", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["guard"]["remote_code"] == ["org/a\x7fb"]
+
+    # Empty string clears remote_code list.
+    assert main(["config", "set", "guard.remote_code", ""]) == 0
+    capsys.readouterr()
+    assert main(["config", "show", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["guard"]["remote_code"] == []
+
+    # Invalid updates fail and leave config unchanged.
+    before = user_cfg.read_text(encoding="utf-8")
+    for key, val in (
+        ("unknown.key", "1"),
+        ("proxy.osv", "maybe"),
+        ("proxy.min_age", "nonsense"),
+        ("guard.mode", "allow"),
+        ("guard.fail_on", "severe"),
+        ("guard.remote_code", "a, ,b"),
+    ):
+        assert main(["config", "set", key, val]) == 2
+        capsys.readouterr()
+    assert user_cfg.read_text(encoding="utf-8") == before
+
+    # Explicit --path outside config_dir uses 0644.
+    ext_cfg = tmp_path / "external.toml"
+    assert main(["config", "set", "guard.mode", "block", "--path", str(ext_cfg)]) == 0
+    if os.name != "nt":
+        assert (ext_cfg.stat().st_mode & 0o777) == 0o644
+
+    # Symlink target is refused.
+    link_cfg = tmp_path / "link.toml"
+    link_cfg.symlink_to(ext_cfg)
+    assert main(["config", "set", "guard.mode", "warn", "--path", str(link_cfg)]) == 2
+    assert "symlink" in capsys.readouterr().err
+
+
+def test_run_audit_records_blocks_from_events_since(monkeypatch, tmp_path, capsys):
+    from buckthorn import proxy as proxy_mod
+
+    _isolate_xdg(monkeypatch, tmp_path)
+
+    class FakeServer:
+        def serve_forever(self):
+            return None
+
+        def shutdown(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    class FakeState:
+        def health_snapshot(self):
+            return {"clean_scans": 1, "blocked_flagged": 1, "blocked_osv": 1}
+
+        def events_since(self, since: int = 0):
+            assert since == 0
+            return {
+                "latest_seq": 4,
+                "events": [
+                    {
+                        "seq": 1,
+                        "ecosystem": "pypi",
+                        "artifact": "ok-1.0.whl",
+                        "sha256": "aaa",
+                        "verdict": "clean",
+                        "rules": [],
+                    },
+                    {
+                        "seq": 2,
+                        "ecosystem": "pypi",
+                        "artifact": "cached-1.0.whl",
+                        "sha256": "bbb",
+                        "verdict": "cached",
+                        "rules": [],
+                    },
+                    {
+                        "seq": 3,
+                        "ecosystem": "pypi",
+                        "artifact": "evil-1.0.whl",
+                        "sha256": "ccc",
+                        "verdict": "blocked_flagged",
+                        "rules": [{"rule_id": "BKT-PTH-001", "detail": "pth exec"}],
+                        "extra_secret": "should-not-appear",
+                    },
+                    {
+                        "seq": 4,
+                        "ecosystem": "npm",
+                        "artifact": "mal-2.0.tgz",
+                        "sha256": "ddd",
+                        "verdict": "blocked_osv",
+                        "rules": [{"rule_id": "OSV-MAL-1"}],
+                    },
+                ],
+            }
+
+    monkeypatch.setattr(
+        proxy_mod,
+        "start_server",
+        lambda *_args, **_kwargs: (FakeServer(), FakeState(), "http://127.0.0.1:9999"),
+    )
+
+    assert main(["run", "--no-guard", "--no-osv", "--", sys.executable, "-c", "pass"]) == 0
+    capsys.readouterr()
+
+    audit_path = tmp_path / "state" / "hedgerow" / "audit.jsonl"
+    events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 1
+    blocks = events[0]["blocks"]
+    assert blocks == [
+        {
+            "ecosystem": "pypi",
+            "artifact": "evil-1.0.whl",
+            "sha256": "ccc",
+            "verdict": "blocked_flagged",
+            "rule_ids": ["BKT-PTH-001"],
+        },
+        {
+            "ecosystem": "npm",
+            "artifact": "mal-2.0.tgz",
+            "sha256": "ddd",
+            "verdict": "blocked_osv",
+            "rule_ids": ["OSV-MAL-1"],
+        },
+    ]
+    assert "should-not-appear" not in audit_path.read_text(encoding="utf-8")
