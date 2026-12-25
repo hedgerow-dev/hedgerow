@@ -168,18 +168,35 @@ def test_auth_lifecycle_and_security_headers(
         status, _, _ = _raw_request(port, "GET", "/", host_header=f"user@127.0.0.1:{port}")
         assert status == 403
 
-        # Valid bootstrap exchange works once
-        cookie, csrf = _auth_session(port, state.bootstrap_token)
-
-        # Replayed bootstrap token fails with 401
+        # Wrong bootstrap token fails with 401
         status, _, _ = _raw_request(
             port,
             "POST",
             "/api/auth/session",
-            body=json.dumps({"token": state.bootstrap_token}).encode("utf-8"),
+            body=json.dumps({"token": "wrong-token"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
         assert status == 401
+
+        # Valid bootstrap exchange works for first tab
+        cookie, csrf = _auth_session(port, state.bootstrap_token)
+
+        # Reusable session token issues a distinct session/CSRF pair for a second tab
+        cookie2, csrf2 = _auth_session(port, state.bootstrap_token)
+        assert cookie2 != cookie
+        assert csrf2 != csrf
+
+        # MAX_SESSIONS cap evicts the oldest session while keeping the newest active
+        from hedgerow import ui_server as ui_mod
+
+        latest_cookie, latest_csrf = cookie2, csrf2
+        for _ in range(ui_mod.MAX_SESSIONS):
+            latest_cookie, latest_csrf = _auth_session(port, state.bootstrap_token)
+        status, _, _ = _raw_request(
+            port, "GET", "/api/status", headers={"Cookie": cookie, "X-CSRF-Token": csrf}
+        )
+        assert status == 401
+        cookie, csrf = latest_cookie, latest_csrf
 
         # Authenticated GET without X-CSRF-Token rejected (403)
         status, _, _ = _raw_request(port, "GET", "/api/status", headers={"Cookie": cookie})
@@ -749,7 +766,7 @@ def test_run_ui_server_prints_only_token_url_and_ttl(
 ) -> None:
     from hedgerow import ui_server as ui_mod
 
-    assert ui_mod.DEFAULT_BOOTSTRAP_TTL_SECONDS == 300.0
+    assert ui_mod.DEFAULT_BOOTSTRAP_TTL_SECONDS is None
 
     opened: list[str] = []
 
@@ -787,7 +804,7 @@ def test_run_ui_server_prints_only_token_url_and_ttl(
         assert rc == 0
         out = capsys.readouterr().out
         assert "hedgerow ui ready on 127.0.0.1:55123 (loopback only)" in out
-        assert "open once (valid 5m): http://127.0.0.1:55123/#token=" in out
+        assert "open: http://127.0.0.1:55123/#token=" in out
         assert "listening at http://" not in out
         assert len(opened) == (1 if open_browser else 0)
 

@@ -1277,7 +1277,7 @@ async function completeAuth(token) {
       return false;
     }
     try {
-      window.sessionStorage.setItem(CSRF_STORAGE_KEY, state.csrfToken);
+      window.localStorage.setItem(CSRF_STORAGE_KEY, state.csrfToken);
     } catch {
       // Storage unavailable
     }
@@ -1288,7 +1288,9 @@ async function completeAuth(token) {
     startPolling();
     return true;
   } catch (err) {
-    showLockedState(`${err.message}. Reopen the one-time URL printed by hedgerow ui.`);
+    showLockedState(
+      `${err.message} for ${window.location.host}. Copy the link from the terminal running hedgerow ui on this port.`
+    );
     return false;
   }
 }
@@ -1317,7 +1319,7 @@ async function bootstrap() {
 
   let storedCsrf = "";
   try {
-    storedCsrf = window.sessionStorage.getItem(CSRF_STORAGE_KEY) || "";
+    storedCsrf = window.localStorage.getItem(CSRF_STORAGE_KEY) || "";
   } catch {
     storedCsrf = "";
   }
@@ -1331,11 +1333,13 @@ async function bootstrap() {
       return;
     } catch (err) {
       try {
-        window.sessionStorage.removeItem(CSRF_STORAGE_KEY);
+        window.localStorage.removeItem(CSRF_STORAGE_KEY);
       } catch {
         // Storage unavailable
       }
-      showLockedState(`${err.message}. Reopen the one-time URL printed by hedgerow ui.`);
+      showLockedState(
+        `${err.message} for ${window.location.host}. Copy the link from the terminal running hedgerow ui on this port.`
+      );
       return;
     }
   }

@@ -78,7 +78,7 @@ MAX_DAEMON_RESPONSE_BYTES = 64 * 1024
 MAX_SESSIONS = 16
 REQUEST_TIMEOUT_SECONDS = 15.0
 UPLOAD_READ_TIMEOUT_S = 30.0
-DEFAULT_BOOTSTRAP_TTL_SECONDS = 300.0
+DEFAULT_BOOTSTRAP_TTL_SECONDS: float | None = None
 CONCURRENCY_LIMIT = 8
 UPLOAD_CONCURRENCY_LIMIT = 2
 SESSION_COOKIE_NAME = "hedgerow_ui_session"
@@ -513,7 +513,7 @@ class UIServerState:
         host: str,
         explicit_config: Path | None = None,
         no_config: bool = False,
-        bootstrap_ttl: float = DEFAULT_BOOTSTRAP_TTL_SECONDS,
+        bootstrap_ttl: float | None = DEFAULT_BOOTSTRAP_TTL_SECONDS,
         max_upload_bytes: int = MAX_UPLOAD_BYTES,
         concurrency_limit: int = CONCURRENCY_LIMIT,
     ) -> None:
@@ -528,8 +528,9 @@ class UIServerState:
         self.daemon_lock = threading.Lock()
         self._lock = threading.Lock()
         self._bootstrap_token = secrets.token_urlsafe(32)
-        self._bootstrap_deadline = time.monotonic() + bootstrap_ttl
-        self._bootstrap_used = False
+        self._bootstrap_deadline = (
+            time.monotonic() + bootstrap_ttl if bootstrap_ttl is not None else None
+        )
         self._sessions: dict[str, str] = {}
 
     @property
@@ -549,9 +550,7 @@ class UIServerState:
         if not isinstance(presented, str) or not presented:
             return None
         with self._lock:
-            if self._bootstrap_used:
-                return None
-            if time.monotonic() > self._bootstrap_deadline:
+            if self._bootstrap_deadline is not None and time.monotonic() > self._bootstrap_deadline:
                 return None
             ok = hmac.compare_digest(
                 presented.encode("utf-8"),
@@ -559,7 +558,6 @@ class UIServerState:
             )
             if not ok:
                 return None
-            self._bootstrap_used = True
             session_id = secrets.token_urlsafe(32)
             csrf_token = secrets.token_urlsafe(24)
             if len(self._sessions) >= MAX_SESSIONS:
@@ -1349,7 +1347,7 @@ def create_ui_server(
     port: int = 0,
     explicit_config: Path | None = None,
     no_config: bool = False,
-    bootstrap_ttl: float = DEFAULT_BOOTSTRAP_TTL_SECONDS,
+    bootstrap_ttl: float | None = DEFAULT_BOOTSTRAP_TTL_SECONDS,
     max_upload_bytes: int = MAX_UPLOAD_BYTES,
 ) -> tuple[QuietUIServer, UIServerState]:
     """Create a loopback-only UI server without starting its event loop."""
@@ -1406,7 +1404,7 @@ def run_ui_server(
         f"hedgerow ui ready on {ui_state.url_host}:{server.bound_port} (loopback only)",
         flush=True,
     )
-    print(f"open once (valid 5m): {bootstrap_url}", flush=True)
+    print(f"open: {bootstrap_url}", flush=True)
     timer: threading.Timer | None = None
     if open_browser:
         timer = threading.Timer(0.05, _open_browser_url, args=(bootstrap_url,))
