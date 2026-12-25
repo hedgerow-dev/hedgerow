@@ -50,6 +50,9 @@ hedgerow = "hedgerow.cli:main"
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9.0", "ruff>=0.4,<1.0"]
 
+[tool.hatch.build.targets.wheel]
+packages = ["hedgerow"]
+
 [tool.hatch.build.targets.sdist]
 include = ["/hedgerow", "/tests"]
 

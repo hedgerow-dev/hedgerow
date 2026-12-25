@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hedgerow ui</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-title">hedgerow</div>
+        <div class="status-pill" id="status-pill" data-state="stopped">
+          <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+          <span class="status-text tabular" id="status-label">Connecting...</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="resume-btn" hidden>Resume</button>
+        <div class="pause-group" id="pause-group">
+          <select id="pause-select" class="select-input" aria-label="Pause duration">
+            <option value="15m">Pause 15m</option>
+            <option value="1h">Pause 1h</option>
+            <option value="until 09:00">Until 09:00</option>
+          </select>
+          <button type="button" class="btn btn-secondary" id="pause-btn">Pause</button>
+        </div>
+        <button type="button" class="btn btn-primary" id="daemon-toggle-btn">Start</button>
+        <button type="button" class="btn btn-secondary" id="osv-refresh-btn">Refresh OSV</button>
+        <button type="button" class="btn btn-ghost" id="theme-toggle-btn" aria-label="Toggle color theme">Theme</button>
+      </div>
+    </header>
+
+    <div class="notice-banner" id="auth-banner" data-tone="error" hidden></div>
+    <div class="notice-banner" id="toast-banner" data-tone="info" hidden></div>
+
+    <nav class="tab-bar" role="tablist" aria-label="Dashboard sections">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="scan">Scan</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="shells">Shells &amp; Agents</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings">Settings &amp; Diagnostics</button>
+    </nav>
+
+    <main>
+      <section id="panel-overview" class="tab-panel active" role="tabpanel">
+        <div class="attention-banner" id="attention-banner" hidden>
+          <div id="attention-list" class="attention-list"></div>
+          <div id="attention-actions" class="attention-actions"></div>
+        </div>
+
+        <div class="counter-grid" id="counter-grid">
+          <button type="button" class="counter-tile" data-filter="all" aria-pressed="true">
+            <span class="counter-label">Scanned</span>
+            <span class="counter-value tabular" id="count-scanned">0</span>
+          </button>
+          <button type="button" class="counter-tile" data-filter="cached" aria-pressed="false">
+            <span class="counter-label">Cached</span>
+            <span class="counter-value tabular" id="count-cached">0</span>
+          </button>
+          <button type="button" class="counter-tile" data-filter="blocked" aria-pressed="false">
+            <span class="counter-label">Blocked</span>
+            <span class="counter-value tabular" id="count-blocked">0</span>
+          </button>
+          <button type="button" class="counter-tile" data-filter="held" id="tile-held" aria-pressed="false" hidden>
+            <span class="counter-label">Held</span>
+            <span class="counter-value tabular" id="count-held">0</span>
+          </button>
+        </div>
+
+        <div class="overview-layout">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Activity Feed</h2>
+              <span class="meta-text tabular" id="feed-meta">Live</span>
+            </div>
+            <div id="activity-list" class="activity-list"></div>
+          </div>
+
+          <div class="card" id="inspector-card" hidden>
+            <div class="card-header">
+              <h2 class="card-title">Block Inspector</h2>
+              <button type="button" class="btn btn-ghost" id="inspector-close-btn">Close</button>
+            </div>
+            <div id="inspector-body" class="inspector-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-scan" class="tab-panel" role="tabpanel" hidden>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Scan a File</h2>
+            <span class="meta-text">Scanned locally in a temp folder, never executed</span>
+          </div>
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Drop a model or package file to scan">
+            <p class="dropzone-title">Drop a model or package file here</p>
+            <p class="meta-text">.pkl, .pt, .pth, .safetensors, .gguf, .onnx, .keras, .h5, .joblib, .bin, .whl, .tar.gz, .tgz, .zip, .nupkg, .vsix</p>
+            <input type="file" id="scan-file-input" class="file-input-hidden">
+            <button type="button" class="btn btn-secondary" id="scan-pick-btn">Choose File</button>
+          </div>
+          <div id="scan-result" class="result-panel" hidden></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Audit a Local Folder</h2>
+            <span class="meta-text">Always runs with no repo config and offline mode</span>
+          </div>
+          <form id="audit-form" class="inline-form">
+            <input type="text" id="audit-path-input" class="text-input" placeholder="/path/to/repo" autocomplete="off">
+            <button type="submit" class="btn btn-primary" id="audit-run-btn">Audit Folder</button>
+            <button type="button" class="btn btn-secondary" id="audit-sarif-btn" disabled>Export SARIF</button>
+          </form>
+          <div id="audit-result" class="result-panel" hidden></div>
+        </div>
+      </section>
+
+      <section id="panel-shells" class="tab-panel" role="tabpanel" hidden>
+        <div class="card" id="bypass-card" hidden>
+          <div class="card-header">
+            <h2 class="card-title">Bypass Environment Variables</h2>
+          </div>
+          <div id="bypass-list" class="stack-sm"></div>
+        </div>
+
+        <div class="shells-grid" id="shells-grid"></div>
+
+        <div class="card" id="diff-card" hidden>
+          <div class="card-header">
+            <h2 class="card-title" id="diff-title">Preview Diff</h2>
+            <button type="button" class="btn btn-ghost" id="diff-close-btn">Close</button>
+          </div>
+          <pre class="code-block" id="diff-content"></pre>
+        </div>
+      </section>
+
+      <section id="panel-settings" class="tab-panel" role="tabpanel" hidden>
+        <div class="settings-grid">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Proxy Policy</h2>
+            </div>
+            <div class="field-row">
+              <label for="cfg-min-age">Release-age hold</label>
+              <select id="cfg-min-age" class="select-input">
+                <option value="">Off</option>
+                <option value="24h">24h</option>
+                <option value="48h">48h</option>
+                <option value="7d">7d</option>
+                <option value="14d">14d</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="cfg-osv">Check offline OSV snapshot</label>
+              <input type="checkbox" id="cfg-osv">
+            </div>
+            <div class="field-row">
+              <span class="meta-text" id="settings-osv-detail">Status: unknown</span>
+              <button type="button" class="btn btn-secondary" id="settings-osv-refresh-btn">Refresh OSV</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Hayward Load Guard</h2>
+            </div>
+            <div class="field-row">
+              <label for="cfg-guard-mode">Mode</label>
+              <select id="cfg-guard-mode" class="select-input">
+                <option value="block">block</option>
+                <option value="warn">warn</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="cfg-fail-on">Fail on severity</label>
+              <select id="cfg-fail-on" class="select-input">
+                <option value="critical">critical</option>
+                <option value="high">high</option>
+                <option value="medium">medium</option>
+                <option value="low">low</option>
+                <option value="info">info</option>
+                <option value="never">never</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="cfg-vet-remote">Vet remote code</label>
+              <input type="checkbox" id="cfg-vet-remote">
+            </div>
+            <div class="field-row">
+              <label for="cfg-strict">Strict mode</label>
+              <input type="checkbox" id="cfg-strict">
+            </div>
+            <div class="field-col">
+              <label for="cfg-remote-repos">Trusted Hugging Face repos (comma-separated)</label>
+              <div class="inline-form">
+                <input type="text" id="cfg-remote-repos" class="text-input" placeholder="org/repo-one, org/repo-two">
+                <button type="button" class="btn btn-secondary" id="cfg-remote-save-btn">Save</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Artifact Cache</h2>
+            </div>
+            <p class="tabular" id="cache-detail">Loading...</p>
+            <button type="button" class="btn btn-secondary" id="cache-clear-btn">Clear Cache</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Activity Export</h2>
+            </div>
+            <p class="meta-text">CSV exports neutralize spreadsheet formula prefixes.</p>
+            <div class="button-row">
+              <button type="button" class="btn btn-secondary" id="export-json-btn">Export JSON</button>
+              <button type="button" class="btn btn-secondary" id="export-csv-btn">Export CSV</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Allowlist</h2>
+            <span class="meta-text" id="allowlist-path-label"></span>
+          </div>
+          <div id="allowlist-table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Diagnostics</h2>
+            <div class="button-row">
+              <button type="button" class="btn btn-secondary" id="doctor-run-btn">Run Doctor</button>
+              <button type="button" class="btn btn-secondary" id="doctor-copy-btn">Copy Sanitized Diagnostics</button>
+            </div>
+          </div>
+          <div id="doctor-grid" class="doctor-grid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="allow-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="allow-modal-title">
+      <div class="card-header">
+        <h2 class="card-title" id="allow-modal-title">Allow This Package</h2>
+        <button type="button" class="btn btn-ghost" id="allow-modal-close-btn">Cancel</button>
+      </div>
+      <form id="allow-modal-form" class="stack-sm">
+        <p id="allow-modal-summary" class="meta-text"></p>
+        <div class="field-col">
+          <label for="allow-mode-select">Entry type</label>
+          <select id="allow-mode-select" class="select-input">
+            <option value="allow">Allow rule for package</option>
+            <option value="ack">Hash-pinned acknowledgement (SHA-256)</option>
+          </select>
+        </div>
+        <div class="field-col">
+          <label for="allow-version-input">Version (required for hash-pinned ack)</label>
+          <input type="text" id="allow-version-input" class="text-input" placeholder="1.0.0">
+        </div>
+        <div class="field-col">
+          <label for="allow-reason-input">Reason (required)</label>
+          <input type="text" id="allow-reason-input" class="text-input" placeholder="Reviewed source and verified safe">
+        </div>
+        <div class="button-row">
+          <button type="submit" class="btn btn-primary" id="allow-save-btn" disabled>Save Entry</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

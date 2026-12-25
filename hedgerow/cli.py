@@ -1,7 +1,7 @@
 """Unified CLI wrapping Buckthorn and Hayward.
 
 hedgerow run [flags] -- <command...>
-hedgerow init | audit | allow | cache | up | down | status | doctor | shell-hook | config | log
+hedgerow init | audit | allow | cache | up | down | ui | status | doctor | shell-hook | config | log
 hedgerow proxy | check | diff | env | osv | guard | hook | hf | mcp ...
 hedgerow scan | hub | verify | receipt | lock ...
 """
@@ -99,6 +99,7 @@ commands:
   down          stop the background localhost proxy daemon
   pause         temporarily bypass the daemon proxy (e.g. 15m or until 09:00)
   resume        resume a paused daemon proxy immediately
+  ui            open the local web dashboard (loopback only, zero telemetry)
   status        show daemon, OSV snapshot, and config status
   doctor        verify proxy, Hayward detection, OSV snapshot, and environment
   shell-hook    print zsh, bash, or fish functions to protect package installs
@@ -523,6 +524,31 @@ def _cmd_resume(argv: list[str]) -> int:
     stream = sys.stdout if rc == 0 else sys.stderr
     print(msg, file=stream)
     return rc
+
+
+def _cmd_ui(argv: list[str]) -> int:
+    from hedgerow.ui_server import run_ui_server
+
+    parser = argparse.ArgumentParser(prog="hedgerow ui")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-open", action="store_true")
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--no-config", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config, no_config=args.no_config)
+        return run_ui_server(
+            cfg,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+            explicit_config=args.config,
+            no_config=args.no_config,
+        )
+    except (ConfigError, ValueError, OSError) as exc:
+        print(f"hedgerow ui: {exc}", file=sys.stderr)
+        return 2
 
 
 def _cmd_serve(argv: list[str]) -> int:
@@ -1055,6 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_pause(rest)
     if head == "resume":
         return _cmd_resume(rest)
+    if head == "ui":
+        return _cmd_ui(rest)
     if head == "status":
         return _cmd_status(rest)
     if head == "doctor":
