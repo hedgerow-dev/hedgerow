@@ -1219,6 +1219,19 @@ function bindEvents() {
   document.getElementById("allow-version-input").addEventListener("input", updateAllowSaveState);
   document.getElementById("allow-reason-input").addEventListener("input", updateAllowSaveState);
   document.getElementById("allow-modal-form").addEventListener("submit", submitAllowModal);
+  document.getElementById("unlock-form").addEventListener("submit", async (evt) => {
+    evt.preventDefault();
+    const input = document.getElementById("unlock-token-input");
+    const token = extractTokenFromInput(input.value);
+    if (!token) {
+      showLockedState("Paste the one-time URL or token printed by hedgerow ui.");
+      return;
+    }
+    const ok = await completeAuth(token);
+    if (ok) {
+      input.value = "";
+    }
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && state.authenticated) {
@@ -1227,6 +1240,57 @@ function bindEvents() {
       document.getElementById("feed-meta").textContent = "Paused (tab hidden)";
     }
   });
+}
+
+function extractTokenFromInput(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/[#?&]token=([^&#\s]+)/) || trimmed.match(/^token=([^&#\s]+)/);
+  if (match && match[1]) {
+    try {
+      return decodeURIComponent(match[1]);
+    } catch {
+      return "";
+    }
+  }
+  return trimmed;
+}
+
+function showLockedState(message) {
+  state.csrfToken = "";
+  state.authenticated = false;
+  showBanner("auth-banner", message, "error");
+  const card = document.getElementById("unlock-card");
+  if (card) card.hidden = false;
+  document.getElementById("status-label").textContent = "Locked";
+  const input = document.getElementById("unlock-token-input");
+  if (input) input.focus();
+}
+
+async function completeAuth(token) {
+  try {
+    const data = await apiPost("/api/auth/session", { token });
+    state.csrfToken = data.csrf_token || "";
+    state.authenticated = Boolean(state.csrfToken);
+    if (!state.authenticated) {
+      showLockedState("Invalid or expired bootstrap token. Reopen the one-time URL printed by hedgerow ui.");
+      return false;
+    }
+    try {
+      window.sessionStorage.setItem(CSRF_STORAGE_KEY, state.csrfToken);
+    } catch {
+      // Storage unavailable
+    }
+    showBanner("auth-banner", "", "info");
+    const card = document.getElementById("unlock-card");
+    if (card) card.hidden = true;
+    await Promise.all([pollStatus(), loadAuditLog()]);
+    startPolling();
+    return true;
+  } catch (err) {
+    showLockedState(`${err.message}. Reopen the one-time URL printed by hedgerow ui.`);
+    return false;
+  }
 }
 
 async function bootstrap() {
@@ -1240,68 +1304,43 @@ async function bootstrap() {
   }
 
   if (match && match[1]) {
+    let token = "";
     try {
-      const token = decodeURIComponent(match[1]);
-      const data = await apiPost("/api/auth/session", { token });
-      state.csrfToken = data.csrf_token || "";
-      state.authenticated = Boolean(state.csrfToken);
-      if (state.csrfToken) {
-        try {
-          window.sessionStorage.setItem(CSRF_STORAGE_KEY, state.csrfToken);
-        } catch {
-          // Storage unavailable
-        }
-      }
-    } catch (err) {
-      showBanner(
-        "auth-banner",
-        `${err.message}. Reopen the one-time URL printed by hedgerow ui.`,
-        "error"
-      );
-      document.getElementById("status-label").textContent = "Locked";
+      token = decodeURIComponent(match[1]);
+    } catch {
+      showLockedState("Invalid bootstrap token. Open the one-time URL printed by hedgerow ui.");
       return;
     }
-  } else {
-    let storedCsrf = "";
+    await completeAuth(token);
+    return;
+  }
+
+  let storedCsrf = "";
+  try {
+    storedCsrf = window.sessionStorage.getItem(CSRF_STORAGE_KEY) || "";
+  } catch {
+    storedCsrf = "";
+  }
+  if (storedCsrf) {
+    state.csrfToken = storedCsrf;
+    state.authenticated = true;
     try {
-      storedCsrf = window.sessionStorage.getItem(CSRF_STORAGE_KEY) || "";
-    } catch {
-      storedCsrf = "";
-    }
-    if (storedCsrf) {
-      state.csrfToken = storedCsrf;
-      state.authenticated = true;
+      await apiGet("/api/status?since=0");
+      await Promise.all([pollStatus(), loadAuditLog()]);
+      startPolling();
+      return;
+    } catch (err) {
       try {
-        await apiGet("/api/status?since=0");
-      } catch (err) {
-        state.csrfToken = "";
-        state.authenticated = false;
-        try {
-          window.sessionStorage.removeItem(CSRF_STORAGE_KEY);
-        } catch {
-          // Storage unavailable
-        }
-        showBanner(
-          "auth-banner",
-          `${err.message}. Reopen the one-time URL printed by hedgerow ui.`,
-          "error"
-        );
-        document.getElementById("status-label").textContent = "Locked";
-        return;
+        window.sessionStorage.removeItem(CSRF_STORAGE_KEY);
+      } catch {
+        // Storage unavailable
       }
-    } else {
-      showBanner(
-        "auth-banner",
-        "Missing bootstrap token. Open the one-time URL printed by hedgerow ui.",
-        "error"
-      );
-      document.getElementById("status-label").textContent = "Locked";
+      showLockedState(`${err.message}. Reopen the one-time URL printed by hedgerow ui.`);
       return;
     }
   }
 
-  await Promise.all([pollStatus(), loadAuditLog()]);
-  startPolling();
+  showLockedState("Missing bootstrap token. Open the one-time URL printed by hedgerow ui.");
 }
 
 bootstrap();

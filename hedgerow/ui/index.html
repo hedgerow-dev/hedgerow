@@ -34,6 +34,15 @@
     </header>
 
     <div class="notice-banner" id="auth-banner" data-tone="error" hidden></div>
+    <section class="card unlock-card" id="unlock-card" hidden aria-label="Unlock dashboard">
+      <form id="unlock-form" class="unlock-form">
+        <label class="unlock-label" for="unlock-token-input">Paste the one-time URL or token printed by hedgerow ui</label>
+        <div class="unlock-row">
+          <input id="unlock-token-input" class="text-input unlock-input" type="password" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:.../#token=... or token">
+          <button type="submit" class="btn btn-primary" id="unlock-submit-btn">Unlock</button>
+        </div>
+      </form>
+    </section>
     <div class="notice-banner" id="toast-banner" data-tone="info" hidden></div>
 
     <nav class="tab-bar" role="tablist" aria-label="Dashboard sections">

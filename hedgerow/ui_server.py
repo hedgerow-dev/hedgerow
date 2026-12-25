@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -77,7 +78,7 @@ MAX_DAEMON_RESPONSE_BYTES = 64 * 1024
 MAX_SESSIONS = 16
 REQUEST_TIMEOUT_SECONDS = 15.0
 UPLOAD_READ_TIMEOUT_S = 30.0
-DEFAULT_BOOTSTRAP_TTL_SECONDS = 60.0
+DEFAULT_BOOTSTRAP_TTL_SECONDS = 300.0
 CONCURRENCY_LIMIT = 8
 UPLOAD_CONCURRENCY_LIMIT = 2
 SESSION_COOKIE_NAME = "hedgerow_ui_session"
@@ -1367,6 +1368,21 @@ def create_ui_server(
     return server, ui_state
 
 
+def _open_browser_url(url: str) -> None:
+    """Open the bootstrap URL in the default browser without crashing the server."""
+    with contextlib.suppress(Exception):
+        if sys.platform == "darwin":
+            subprocess.Popen(  # noqa: S603
+                ["/usr/bin/open", url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        else:
+            webbrowser.open(url, new=2)
+
+
 def run_ui_server(
     config: HedgerowConfig,
     *,
@@ -1386,16 +1402,22 @@ def run_ui_server(
     )
     base_url = f"http://{ui_state.url_host}:{server.bound_port}/"
     bootstrap_url = f"{base_url}#token={ui_state.bootstrap_token}"
-    print(f"hedgerow ui listening at {base_url}", flush=True)
+    print(
+        f"hedgerow ui ready on {ui_state.url_host}:{server.bound_port} (loopback only)",
+        flush=True,
+    )
+    print(f"open once (valid 5m): {bootstrap_url}", flush=True)
+    timer: threading.Timer | None = None
     if open_browser:
-        with contextlib.suppress(Exception):
-            webbrowser.open(bootstrap_url, new=2)
-    else:
-        print(f"open once: {bootstrap_url}", flush=True)
+        timer = threading.Timer(0.05, _open_browser_url, args=(bootstrap_url,))
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print(f"\nhedgerow ui stopped ({datetime.now(UTC).strftime('%H:%M:%S')} UTC)", flush=True)
     finally:
+        if timer is not None:
+            timer.cancel()
         server.server_close()
     return 0

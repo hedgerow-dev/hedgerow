@@ -742,3 +742,63 @@ def test_restart_daemon_delegates_to_active_service(monkeypatch: pytest.MonkeyPa
     restarted, err = ui_mod._restart_daemon_if_running(state, cfg)
     assert (restarted, err) == (True, None)
     assert called == ["service"]
+
+
+def test_run_ui_server_prints_only_token_url_and_ttl(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hedgerow import ui_server as ui_mod
+
+    assert ui_mod.DEFAULT_BOOTSTRAP_TTL_SECONDS == 300.0
+
+    opened: list[str] = []
+
+    class _FakeServer:
+        bound_port = 55123
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            pass
+
+    class _ImmediateTimer:
+        def __init__(self, _interval: float, fn: Any, args: tuple[Any, ...] = ()) -> None:
+            self._fn = fn
+            self._args = args
+            self.daemon = False
+
+        def start(self) -> None:
+            self._fn(*self._args)
+
+        def cancel(self) -> None:
+            pass
+
+    def _fake_create(*_a: Any, **_kw: Any) -> tuple[Any, Any]:
+        return _FakeServer(), ui_mod.UIServerState(HedgerowConfig(), host="127.0.0.1")
+
+    monkeypatch.setattr(ui_mod, "create_ui_server", _fake_create)
+    monkeypatch.setattr(ui_mod, "_open_browser_url", lambda url: opened.append(url))
+    monkeypatch.setattr(ui_mod.threading, "Timer", _ImmediateTimer)
+
+    for open_browser in (True, False):
+        opened.clear()
+        rc = ui_mod.run_ui_server(HedgerowConfig(), open_browser=open_browser)
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "hedgerow ui ready on 127.0.0.1:55123 (loopback only)" in out
+        assert "open once (valid 5m): http://127.0.0.1:55123/#token=" in out
+        assert "listening at http://" not in out
+        assert len(opened) == (1 if open_browser else 0)
+
+
+def test_unlock_form_present_and_app_js_safe() -> None:
+    ui_dir = Path(__file__).resolve().parent.parent / "hedgerow" / "ui"
+    html = (ui_dir / "index.html").read_text(encoding="utf-8")
+    js = (ui_dir / "app.js").read_text(encoding="utf-8")
+    assert 'id="unlock-form"' in html
+    assert 'id="unlock-token-input"' in html
+    assert "extractTokenFromInput" in js
+    assert "unlock-form" in js
+    assert "innerHTML" not in js
+    assert "eval(" not in js

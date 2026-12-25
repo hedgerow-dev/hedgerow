@@ -641,6 +641,37 @@ body {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
 }
 
+.unlock-card {
+  margin-bottom: 14px;
+}
+
+.unlock-card[hidden] {
+  display: none;
+}
+
+.unlock-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.unlock-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.unlock-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.unlock-input {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
 @media (max-width: 720px) {
   .activity-row {
     grid-template-columns: auto 1fr;
