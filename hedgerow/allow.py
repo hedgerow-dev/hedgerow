@@ -10,7 +10,7 @@ from typing import Any
 
 from buckthorn import cli as bkt_cli
 
-from hedgerow.config import ConfigError, write_private_text
+from hedgerow.config import ConfigError, _is_within, config_dir, write_private_text
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_ALLOWLIST_NAME = "buckthorn-allow.json"
@@ -41,7 +41,8 @@ def _validate_and_save(path: Path, doc: dict[str, Any]) -> None:
             bkt_cli._load_allowlist_file(Path(tmp.name))
         except bkt_cli.InputError as exc:
             raise ConfigError(str(exc)) from exc
-    write_private_text(path, text, force=True, mode=0o644)
+    mode = 0o600 if _is_within(path.parent, config_dir()) else 0o644
+    write_private_text(path, text, force=True, mode=mode)
 
 
 def add_allow_entry(

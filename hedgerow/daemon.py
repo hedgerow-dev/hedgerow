@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import pickle
+import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -18,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +37,10 @@ from hedgerow.config import (
     HedgerowConfig,
     ensure_private_dir,
     read_audit_events,
+    read_regular_file_bytes,
     state_dir,
     write_private_json,
+    write_private_text,
 )
 
 BYPASS_ENV_VARS = (
@@ -46,6 +52,56 @@ BYPASS_ENV_VARS = (
 )
 _PROXY_ENV_KEYS = ("PIP_INDEX_URL", "UV_DEFAULT_INDEX", "npm_config_registry", "HF_ENDPOINT")
 _MAX_HEALTH_BYTES = 64 * 1024
+_MAX_SHELL_PROFILE_BYTES = 1024 * 1024
+_UNTIL_RE = re.compile(r"^until\s+(\d{1,2}):(\d{2})$", re.IGNORECASE)
+_HOOK_START = "# >>> hedgerow >>>"
+_HOOK_END = "# <<< hedgerow <<<"
+_HOOK_PROBE_PY = (
+    "import json, os, stat, sys, urllib.parse, urllib.request\n"
+    "from datetime import datetime, timezone\n"
+    "fd = -1\n"
+    "try:\n"
+    "    p = sys.argv[1]\n"
+    "    fd = os.open(p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))\n"
+    "    st = os.fstat(fd)\n"
+    "    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:\n"
+    "        raise SystemExit(0)\n"
+    "    with os.fdopen(fd, 'rb') as fh:\n"
+    "        fd = -1\n"
+    "        raw = fh.read(65536)\n"
+    "    d = json.loads(raw.decode('utf-8'))\n"
+    "    pid = d.get('pid')\n"
+    "    u = str(d.get('url', '')).rstrip('/')\n"
+    "    parsed = urllib.parse.urlparse(u)\n"
+    "    host = (parsed.hostname or '').lower()\n"
+    "    if (\n"
+    "        isinstance(pid, int) and not isinstance(pid, bool) and pid > 0\n"
+    "        and parsed.scheme in ('http', 'https')\n"
+    "        and host in ('127.0.0.1', 'localhost', '::1')\n"
+    "    ):\n"
+    "        os.kill(pid, 0)\n"
+    "        ps = d.get('paused_until')\n"
+    "        if isinstance(ps, str) and ps:\n"
+    "            try:\n"
+    "                dt = datetime.fromisoformat(ps.replace('Z', '+00:00'))\n"
+    "                if dt.tzinfo is not None and dt > datetime.now(timezone.utc):\n"
+    "                    print('PAUSED')\n"
+    "                    raise SystemExit(0)\n"
+    "            except ValueError:\n"
+    "                pass\n"
+    "        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+    "        with op.open(u + '/healthz', timeout=0.4) as r:\n"
+    "            if r.status == 200 and r.headers.get('X-Hedgerow-Proxy') == 'active':\n"
+    "                print(u)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "finally:\n"
+    "    if fd >= 0:\n"
+    "        try:\n"
+    "            os.close(fd)\n"
+    "        except OSError:\n"
+    "            pass\n"
+)
 
 
 def daemon_state_path() -> Path:
@@ -389,6 +445,102 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
     return 1, f"hedgerow daemon (pid {pid}) did not exit within 5s"
 
 
+def _parse_pause_duration(spec: str) -> datetime:
+    """Parse a pause duration like 15m, 1h, 2d, or 'until HH:MM' into a future UTC datetime."""
+    raw = spec.strip()
+    if not raw:
+        raise ConfigError("pause duration must not be empty")
+    until_match = _UNTIL_RE.fullmatch(raw)
+    if until_match:
+        hour = int(until_match.group(1))
+        minute = int(until_match.group(2))
+        if hour > 23 or minute > 59:
+            raise ConfigError(f"invalid time for pause: {raw!r} (expected HH:MM in 24-hour format)")
+        local_now = datetime.now().astimezone()
+        target = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= local_now:
+            target += timedelta(days=1)
+        return target.astimezone(UTC)
+    if raw.lower().startswith("until "):
+        raise ConfigError(f"invalid pause time: {raw!r} (expected 'until HH:MM')")
+    try:
+        seconds = bkt_lock.parse_min_age(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid pause duration: {exc}") from exc
+    if seconds <= 0:
+        raise ConfigError("pause duration must be greater than 0")
+    return datetime.now(UTC) + timedelta(seconds=seconds)
+
+
+def _pause_info(state_data: dict[str, Any] | None) -> tuple[bool, str | None, int]:
+    """Return (paused, paused_until_iso, remaining_seconds) for a daemon state dict."""
+    if not state_data:
+        return False, None, 0
+    raw = state_data.get("paused_until")
+    if not isinstance(raw, str) or not raw.strip():
+        return False, None, 0
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return False, None, 0
+    if dt.tzinfo is None:
+        return False, None, 0
+    dt_utc = dt.astimezone(UTC)
+    now = datetime.now(UTC)
+    if dt_utc <= now:
+        return False, None, 0
+    remaining = int(math.ceil((dt_utc - now).total_seconds()))
+    return True, dt_utc.isoformat(), remaining
+
+
+def daemon_pause(duration: str, state_path: Path | None = None) -> tuple[int, str]:
+    try:
+        until = _parse_pause_duration(duration)
+    except ConfigError as exc:
+        return 2, str(exc)
+
+    try:
+        lock_ctx = _daemon_lock()
+    except (OSError, ConfigError) as exc:
+        return 2, str(exc)
+
+    with lock_ctx:
+        target = state_path or daemon_state_path()
+        raw = read_daemon_state(target)
+        if raw is None:
+            return 1, "hedgerow daemon is not running"
+        url = str(raw.get("url", ""))
+        if not url or query_health(url, timeout=1.0) is None:
+            return 1, "hedgerow daemon is not running"
+        updated = dict(raw)
+        updated["paused_until"] = until.isoformat()
+        try:
+            write_private_json(target, updated)
+        except (OSError, ConfigError) as exc:
+            return 2, str(exc)
+        return 0, f"hedgerow daemon paused until {until.isoformat()}"
+
+
+def daemon_resume(state_path: Path | None = None) -> tuple[int, str]:
+    try:
+        lock_ctx = _daemon_lock()
+    except (OSError, ConfigError) as exc:
+        return 2, str(exc)
+
+    with lock_ctx:
+        target = state_path or daemon_state_path()
+        raw = _read_raw_state(target)
+        if raw is not None and "paused_until" in raw:
+            updated = {k: v for k, v in raw.items() if k != "paused_until"}
+            try:
+                write_private_json(target, updated)
+            except (OSError, ConfigError) as exc:
+                return 2, str(exc)
+        if read_daemon_state(target) is None:
+            return 0, "hedgerow daemon is not running"
+        return 0, "hedgerow daemon resumed"
+
+
 def _osv_summary() -> dict[str, Any]:
     rc, lines = bkt_osv.status_lines(bkt_osv.default_dir())
     status = "unknown"
@@ -408,6 +560,7 @@ def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None)
     st = read_daemon_state()
     health = query_health(str(st["url"])) if st and st.get("url") else None
     running = st is not None and health is not None
+    paused, paused_until, pause_remaining = _pause_info(st) if running else (False, None, 0)
     audit_path = config.effective_audit_log()
     recent_blocks = 0
     if audit_path is not None:
@@ -427,6 +580,9 @@ def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None)
             "pid": st.get("pid") if running and st else None,
             "url": st.get("url") if running and st else None,
             "started_at": st.get("started_at") if running and st else None,
+            "paused": paused,
+            "paused_until": paused_until,
+            "pause_remaining_seconds": pause_remaining,
             "health": health,
         },
         "osv": _osv_summary(),
@@ -572,6 +728,7 @@ def run_doctor(
 
 def render_shell_hook(shell: str) -> str:
     tools = ("pip", "pip3", "uv", "npm", "pnpm", "yarn", "npx")
+    unset_args = " ".join(f"-u {k}" for k in BYPASS_ENV_VARS)
     if shell in ("zsh", "bash"):
         lines = [
             f'# hedgerow shell hook for {shell}. Add: eval "$(hedgerow shell-hook {shell})"',
@@ -587,37 +744,24 @@ def render_shell_hook(shell: str) -> str:
             '    if [ -r "$state_file" ] && [ ! -L "$state_file" ]'
             " && command -v python3 >/dev/null 2>&1; then",
             "      url=$(python3 -I - \"$state_file\" <<'PY'",
-            "import json, os, sys, urllib.request",
-            "try:",
-            "    p = sys.argv[1]",
-            "    if os.path.islink(p):",
-            "        raise SystemExit(0)",
-            "    d = json.load(open(p, encoding='utf-8'))",
-            "    pid = d.get('pid')",
-            "    u = str(d.get('url', '')).rstrip('/')",
-            "    if (",
-            "        isinstance(pid, int) and not isinstance(pid, bool) and pid > 0",
-            "        and u.startswith(('http://', 'https://'))",
-            "    ):",
-            "        os.kill(pid, 0)",
-            "        op = urllib.request.build_opener(urllib.request.ProxyHandler({}))",
-            "        with op.open(u + '/healthz', timeout=0.4) as r:",
-            "            if r.status == 200 and r.headers.get('X-Hedgerow-Proxy') == 'active':",
-            "                print(u)",
-            "except Exception:",
-            "    pass",
+            *_HOOK_PROBE_PY.splitlines(),
             "PY",
             "      )",
             "    fi",
             "  fi",
-            '  if [ -n "$url" ]; then',
-            '    PIP_INDEX_URL="${url%/}/pypi/" \\',
-            '    UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
-            '    npm_config_registry="${url%/}/npm/" \\',
-            '    YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
-            '    HF_ENDPOINT="${url%/}/hf" \\',
-            '    HF_HUB_DISABLE_XET="1" \\',
+            '  if [ "$url" = "PAUSED" ]; then',
             '    command "$tool" "$@"',
+            "    return $?",
+            "  fi",
+            '  if [ -n "$url" ]; then',
+            f"    command env {unset_args} \\",
+            '      PIP_INDEX_URL="${url%/}/pypi/" \\',
+            '      UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
+            '      npm_config_registry="${url%/}/npm/" \\',
+            '      YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
+            '      HF_ENDPOINT="${url%/}/hf" \\',
+            '      HF_HUB_DISABLE_XET="1" \\',
+            '      "$tool" "$@"',
             "  else",
             '    hedgerow run -- "$tool" "$@"',
             "  fi",
@@ -646,19 +790,14 @@ def render_shell_hook(shell: str) -> str:
             '        set -l state_file "$base_state/hedgerow/daemon.json"',
             '        if test -r "$state_file"; and not test -L "$state_file";'
             " and command -q python3",
-            '            set url (python3 -I -c "import json,os,sys,urllib.request; '
-            "p=sys.argv[1]; "
-            "sys.exit(0) if os.path.islink(p) else None; "
-            "d=json.load(open(p,encoding='utf-8')); pid=d.get('pid'); "
-            "u=str(d.get('url','')).rstrip('/'); "
-            "ok=isinstance(pid,int) and not isinstance(pid,bool) and pid>0 "
-            "and u.startswith(('http://','https://')); "
-            "sys.exit(0) if not ok else None; os.kill(pid,0); "
-            "op=urllib.request.build_opener(urllib.request.ProxyHandler({})); "
-            "r=op.open(u+'/healthz',timeout=0.4); "
-            "print(u) if r.status==200 and r.headers.get('X-Hedgerow-Proxy')=='active' "
-            'else None" "$state_file" 2>/dev/null)',
+            "            set url (printf '%s\\n' \\",
+            *[f'                "{line}" \\' for line in _HOOK_PROBE_PY.splitlines()],
+            '                | python3 -I - "$state_file" 2>/dev/null)',
             "        end",
+            "    end",
+            '    if test "$url" = "PAUSED"',
+            "        command $tool $rest",
+            "        return $status",
             "    end",
             '    if test -n "$url"',
             '        set -l clean (string trim -r -c / "$url")',
@@ -669,7 +808,7 @@ def render_shell_hook(shell: str) -> str:
             '            set -lx YARN_NPM_REGISTRY_SERVER "$clean/npm/"',
             '            set -lx HF_ENDPOINT "$clean/hf"',
             "            set -lx HF_HUB_DISABLE_XET 1",
-            "            command $tool $rest",
+            f"            command env {unset_args} $tool $rest",
             "        end",
             "    else",
             "        hedgerow run -- $tool $rest",
@@ -681,6 +820,226 @@ def render_shell_hook(shell: str) -> str:
         return "\n".join(lines) + "\n"
 
     raise ValueError(f"unsupported shell: {shell}")
+
+
+def _default_shell_profile(shell: str, home: Path | None = None) -> Path:
+    base = (home or Path.home()).expanduser()
+    if shell == "zsh":
+        return base / ".zshrc"
+    if shell == "bash":
+        return base / ".bashrc"
+    if shell == "fish":
+        return base / ".config" / "fish" / "config.fish"
+    raise ValueError(f"unsupported shell: {shell}")
+
+
+def _shell_hook_line(shell: str) -> str:
+    if shell in ("zsh", "bash"):
+        return f'eval "$(hedgerow shell-hook {shell})"'
+    if shell == "fish":
+        return "hedgerow shell-hook fish | source"
+    raise ValueError(f"unsupported shell: {shell}")
+
+
+def _find_hook_block(lines: list[str]) -> tuple[int, int] | None:
+    starts: list[int] = []
+    ends: list[int] = []
+    for i, line in enumerate(lines):
+        stripped = line.rstrip("\r\n")
+        if stripped == _HOOK_START:
+            starts.append(i)
+        elif stripped == _HOOK_END:
+            ends.append(i)
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise ConfigError("corrupted hedgerow shell hook markers")
+    return starts[0], ends[0]
+
+
+def shell_install(
+    shell: str,
+    *,
+    uninstall: bool = False,
+    dry_run: bool = False,
+    path: Path | None = None,
+) -> tuple[int, str]:
+    if shell not in ("zsh", "bash", "fish"):
+        return 2, f"unsupported shell: {shell}"
+
+    target = path.expanduser() if path is not None else _default_shell_profile(shell)
+    if target.is_symlink():
+        return 2, f"refusing symlink: {target}"
+    if target.parent.is_symlink():
+        return 2, f"refusing symlink directory: {target.parent}"
+
+    file_mode = 0o644
+    if target.exists():
+        try:
+            file_mode = stat.S_IMODE(os.lstat(target).st_mode)
+            raw_bytes = read_regular_file_bytes(target, "shell profile", _MAX_SHELL_PROFILE_BYTES)
+            original = raw_bytes.decode("utf-8")
+        except (ConfigError, OSError, UnicodeDecodeError) as exc:
+            return 2, str(exc)
+    else:
+        original = ""
+
+    eol = "\r\n" if "\r\n" in original else "\n"
+    hook_line = _shell_hook_line(shell)
+    block = f"{_HOOK_START}{eol}{hook_line}{eol}{_HOOK_END}{eol}"
+    lines = original.splitlines(keepends=True)
+    try:
+        span = _find_hook_block(lines)
+    except ConfigError as exc:
+        return 2, f"{exc} in {target}; fix markers manually"
+
+    if uninstall:
+        if span is None:
+            return 0, f"hedgerow shell hook not found in {target}"
+        start_idx, end_idx = span
+        updated = "".join(lines[:start_idx] + lines[end_idx + 1 :])
+        action_msg = f"removed hedgerow shell hook from {target}"
+    else:
+        if span is not None:
+            start_idx, end_idx = span
+            existing_block = "".join(lines[start_idx : end_idx + 1])
+            if existing_block == block:
+                return 0, f"hedgerow shell hook already installed in {target}"
+            updated = "".join(lines[:start_idx] + [block] + lines[end_idx + 1 :])
+        elif original:
+            prefix = original if original.endswith(("\n", "\r\n")) else original + eol
+            updated = prefix + eol + block
+        else:
+            updated = block
+        action_msg = f"installed hedgerow shell hook in {target}"
+
+    if dry_run:
+        diff = "".join(
+            difflib.unified_diff(
+                original.splitlines(keepends=True),
+                updated.splitlines(keepends=True),
+                fromfile=f"a/{target.name}",
+                tofile=f"b/{target.name}",
+            )
+        )
+        return 0, diff or action_msg
+
+    try:
+        write_private_text(target, updated, force=True, mode=file_mode)
+    except (ConfigError, OSError) as exc:
+        return 2, str(exc)
+    return 0, action_msg
+
+
+def _claude_hook_configured(text: str) -> bool:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, Mapping):
+        return False
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            cmds: list[str] = []
+            if isinstance(entry.get("command"), str):
+                cmds.append(entry["command"])
+            nested = entry.get("hooks")
+            if isinstance(nested, list):
+                for sub in nested:
+                    if isinstance(sub, Mapping) and isinstance(sub.get("command"), str):
+                        cmds.append(sub["command"])
+            for cmd in cmds:
+                low = cmd.lower()
+                if "buckthorn" in low or "hedgerow" in low:
+                    return True
+    return False
+
+
+def _safe_read_profile_text(path: Path) -> tuple[str | None, str | None]:
+    if path.is_symlink():
+        return None, f"refusing symlink: {path}"
+    if not path.exists():
+        return None, None
+    try:
+        raw = read_regular_file_bytes(path, "file", _MAX_SHELL_PROFILE_BYTES)
+    except ConfigError as exc:
+        return None, str(exc)
+    return raw.decode("utf-8", errors="replace"), None
+
+
+def collect_shell_status(home: Path | None = None) -> dict[str, Any]:
+    base = (home or Path.home()).expanduser()
+    targets: list[dict[str, Any]] = []
+
+    for shell_id in ("zsh", "bash", "fish"):
+        profile_path = _default_shell_profile(shell_id, base)
+        installed = shutil.which(shell_id) is not None
+        text, err = _safe_read_profile_text(profile_path)
+        has_hook = False
+        if text is not None:
+            try:
+                has_block = _find_hook_block(text.splitlines(keepends=True)) is not None
+            except ConfigError as exc:
+                has_block = False
+                err = str(exc)
+            has_hook = has_block or (err is None and f"hedgerow shell-hook {shell_id}" in text)
+        if has_hook:
+            status = "connected"
+            detail = "hedgerow shell hook configured"
+        elif installed:
+            status = "not_connected"
+            detail = err or "hedgerow shell hook not configured"
+        else:
+            status = "unavailable"
+            detail = f"{shell_id} is not installed"
+        targets.append(
+            {
+                "id": shell_id,
+                "name": shell_id,
+                "kind": "shell",
+                "installed": installed,
+                "status": status,
+                "path": str(profile_path),
+                "detail": detail,
+            }
+        )
+
+    claude_dir = base / ".claude"
+    claude_settings = claude_dir / "settings.json"
+    claude_installed = shutil.which("claude") is not None or (
+        claude_dir.is_dir() and not claude_dir.is_symlink()
+    )
+    claude_text, claude_err = _safe_read_profile_text(claude_settings)
+    claude_connected = _claude_hook_configured(claude_text) if claude_text is not None else False
+    if claude_connected:
+        c_status = "connected"
+        c_detail = "hook configured in settings.json"
+    elif claude_installed:
+        c_status = "not_connected"
+        c_detail = claude_err or "hook not configured in settings.json"
+    else:
+        c_status = "unavailable"
+        c_detail = "Claude Code is not installed"
+    targets.append(
+        {
+            "id": "claude-code",
+            "name": "Claude Code",
+            "kind": "agent",
+            "installed": claude_installed,
+            "status": c_status,
+            "path": str(claude_settings),
+            "detail": c_detail,
+        }
+    )
+
+    return {"targets": targets}
 
 
 def cache_status(config: HedgerowConfig) -> dict[str, Any]:

@@ -42,6 +42,17 @@ _PROXY_KEYS = frozenset(
 _GUARD_KEYS = frozenset({"enabled", "mode", "fail_on", "strict", "vet_remote_code", "remote_code"})
 _AUDIT_KEYS = frozenset({"enabled", "path"})
 _SECTIONS = frozenset({"proxy", "guard", "audit"})
+_SECTION_ORDER = ("proxy", "guard", "audit")
+_EDITABLE_CONFIG_KEYS: dict[str, tuple[str, str, str]] = {
+    "proxy.min_age": ("proxy", "min_age", "str"),
+    "proxy.osv": ("proxy", "osv", "bool"),
+    "proxy.cache_enabled": ("proxy", "cache_enabled", "bool"),
+    "guard.mode": ("guard", "mode", "str"),
+    "guard.fail_on": ("guard", "fail_on", "str"),
+    "guard.strict": ("guard", "strict", "bool"),
+    "guard.vet_remote_code": ("guard", "vet_remote_code", "bool"),
+    "guard.remote_code": ("guard", "remote_code", "list"),
+}
 
 
 class ConfigError(ValueError):
@@ -424,6 +435,128 @@ def load_config(
         audit_log=audit_log,
         source=target.resolve(),
     )
+
+
+def _parse_bool_cli(key: str, raw_value: str) -> bool:
+    norm = raw_value.strip().lower()
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    if norm in ("false", "0", "no", "off"):
+        return False
+    raise ConfigError(f"{key} must be a boolean (true or false)")
+
+
+def _toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(val, list):
+        return "[" + ", ".join(_toml_value(item) for item in val) + "]"
+    raise ConfigError(f"unsupported TOML value type: {type(val).__name__}")
+
+
+def _dump_toml(data: dict[str, Any]) -> str:
+    chunks: list[str] = []
+    ordered_sections = [s for s in _SECTION_ORDER if s in data]
+    ordered_sections.extend(sorted(s for s in data if s not in _SECTION_ORDER))
+    for section in ordered_sections:
+        table = data[section]
+        if not isinstance(table, dict):
+            raise ConfigError(f"[{section}] must be a table")
+        lines = [f"[{section}]"]
+        for key in table:
+            lines.append(f"{key} = {_toml_value(table[key])}")
+        chunks.append("\n".join(lines))
+    return "\n\n".join(chunks) + ("\n" if chunks else "")
+
+
+def update_user_config(
+    key: str,
+    raw_value: str,
+    path: Path | None = None,
+) -> tuple[Path, HedgerowConfig]:
+    spec = _EDITABLE_CONFIG_KEYS.get(key)
+    if spec is None:
+        supported = ", ".join(sorted(_EDITABLE_CONFIG_KEYS))
+        raise ConfigError(f"unsupported config key {key!r} (expected one of: {supported})")
+    section, field_name, kind = spec
+
+    target = path.expanduser() if path is not None else config_dir() / "config.toml"
+    if target.is_symlink():
+        raise ConfigError(f"refusing symlink config file: {target}")
+
+    if target.exists():
+        raw_bytes = read_regular_file_bytes(target, "config file", _MAX_CONFIG_BYTES)
+    else:
+        raw_bytes = starter_config_toml().encode("utf-8")
+
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"config file {target}: {exc}") from exc
+
+    unknown_sections = sorted(set(data) - _SECTIONS)
+    if unknown_sections:
+        raise ConfigError(f"unknown section(s) in {target}: {', '.join(unknown_sections)}")
+
+    sec_table = data.get(section)
+    if sec_table is None:
+        sec_table = {}
+        data[section] = sec_table
+    elif not isinstance(sec_table, dict):
+        raise ConfigError(f"[{section}] must be a table")
+
+    if kind == "bool":
+        parsed_val: Any = _parse_bool_cli(key, raw_value)
+    elif kind == "list":
+        stripped = raw_value.strip()
+        parsed_val = [] if not stripped else [item.strip() for item in stripped.split(",")]
+    else:
+        parsed_val = raw_value.strip()
+
+    sec_table[field_name] = parsed_val
+
+    base_dir = target.resolve().parent
+    proxy = _parse_proxy(data["proxy"], base_dir) if "proxy" in data else ProxySettings()
+    guard = _parse_guard(data["guard"]) if "guard" in data else GuardSettings()
+    audit_enabled = True
+    audit_log: Path | None = None
+    if "audit" in data:
+        audit_raw = data["audit"]
+        if not isinstance(audit_raw, dict):
+            raise ConfigError("[audit] must be a table")
+        unknown_audit = sorted(set(audit_raw) - _AUDIT_KEYS)
+        if unknown_audit:
+            raise ConfigError(f"unknown key(s) in [audit]: {', '.join(unknown_audit)}")
+        if "enabled" in audit_raw:
+            audit_enabled = _expect_bool(audit_raw, "enabled", "audit")
+        if "path" in audit_raw:
+            raw_path = _expect_str(audit_raw, "path", "audit").strip()
+            if not raw_path:
+                raise ConfigError("[audit].path must not be empty")
+            audit_log = _resolve_path(raw_path, base_dir)
+
+    serialized = _dump_toml(data)
+    try:
+        tomllib.loads(serialized)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"failed to serialize config {target}: {exc}") from exc
+
+    mode = 0o600 if _is_within(target.parent, config_dir()) else 0o644
+    write_private_text(target, serialized, force=True, mode=mode)
+    cfg = HedgerowConfig(
+        proxy=proxy,
+        guard=guard,
+        audit_enabled=audit_enabled,
+        audit_log=audit_log,
+        source=target.resolve(),
+    )
+    return target, cfg
 
 
 def ensure_private_dir(path: Path) -> None:

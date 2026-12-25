@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from hedgerow.config import (
     read_audit_events,
     starter_config_toml,
     state_dir,
+    update_user_config,
     validate_remote_code,
     validate_upstream_url,
     write_private_text,
@@ -53,13 +55,17 @@ from hedgerow.daemon import (
     build_proxy_config,
     cache_clear,
     cache_status,
+    collect_shell_status,
     collect_status,
     daemon_down,
+    daemon_pause,
+    daemon_resume,
     daemon_up,
     render_shell_hook,
     resolve_osv_snapshot,
     run_doctor,
     serve_daemon,
+    shell_install,
 )
 
 _BUCKTHORN_COMMANDS = frozenset(
@@ -88,13 +94,17 @@ commands:
   audit       scan lockfiles, MCP configs, and model files in one report
   allow       manage allow and hash-pinned acknowledge_unverified entries
   cache       show or clear the clean artifact proxy cache
-  up          start the background localhost proxy daemon
-  down        stop the background localhost proxy daemon
-  status      show daemon, OSV snapshot, and config status
-  doctor      verify proxy, Hayward detection, OSV snapshot, and environment
-  shell-hook  print zsh, bash, or fish functions to protect package installs
-  config      init or show hedgerow.toml configuration
-  log         show recent audit events from hedgerow run
+  up            start the background localhost proxy daemon
+  down          stop the background localhost proxy daemon
+  pause         temporarily bypass the daemon proxy (e.g. 15m or until 09:00)
+  resume        resume a paused daemon proxy immediately
+  status        show daemon, OSV snapshot, and config status
+  doctor        verify proxy, Hayward detection, OSV snapshot, and environment
+  shell-hook    print zsh, bash, or fish functions to protect package installs
+  shell-install install or remove the fenced hedgerow shell hook in a profile
+  shell-status  check shell hook and agent integration status
+  config        init, show, or set hedgerow.toml configuration
+  log           show recent audit events from hedgerow run
 
 Buckthorn pass-through:
   proxy, check, diff, env, osv, guard, hook, hf, mcp
@@ -170,6 +180,38 @@ def _format_summary(stats: dict[str, Any]) -> str | None:
     if held:
         parts.append(f"{held} held (min-age)")
     return "hedgerow: " + ", ".join(parts)
+
+
+def _extract_blocks(proxy_state: Any) -> list[dict[str, Any]]:
+    if proxy_state is None or not hasattr(proxy_state, "events_since"):
+        return []
+    raw = proxy_state.events_since(0)
+    if not isinstance(raw, Mapping):
+        return []
+    events = raw.get("events")
+    if not isinstance(events, list):
+        return []
+    blocks: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        verdict = ev.get("verdict")
+        if verdict is None or verdict in ("clean", "cached"):
+            continue
+        rules_raw = ev.get("rules") or []
+        rule_ids = [
+            str(r["rule_id"]) for r in rules_raw if isinstance(r, Mapping) and r.get("rule_id")
+        ]
+        blocks.append(
+            {
+                "ecosystem": str(ev.get("ecosystem") or ""),
+                "artifact": str(ev.get("artifact") or ""),
+                "sha256": str(ev.get("sha256") or ""),
+                "verdict": str(verdict),
+                "rule_ids": rule_ids,
+            }
+        )
+    return blocks
 
 
 def _run(argv: list[str]) -> int:
@@ -318,11 +360,13 @@ def _run(argv: list[str]) -> int:
         cfg.audit_log = args.audit_log
 
     env = os.environ.copy()
-    if proxy_enabled and not args.quiet:
+    if proxy_enabled:
         bypasses = [k for k in BYPASS_ENV_VARS if env.get(k, "").strip()]
-        if bypasses:
+        for k in BYPASS_ENV_VARS:
+            env.pop(k, None)
+        if bypasses and not args.quiet:
             print(
-                f"hedgerow: warning: {', '.join(bypasses)} set; extra indexes bypass the proxy",
+                f"hedgerow: warning: {', '.join(bypasses)} set; stripped so installs use the proxy",
                 file=sys.stderr,
             )
 
@@ -346,6 +390,7 @@ def _run(argv: list[str]) -> int:
 
     proxy_state = None
     snapshot: dict[str, Any] = {}
+    blocks: list[dict[str, Any]] = []
     exit_code = 2
     with contextlib.ExitStack() as stack:
         if guard_enabled:
@@ -392,6 +437,7 @@ def _run(argv: list[str]) -> int:
         finally:
             if proxy_state is not None:
                 snapshot = proxy_state.health_snapshot()
+                blocks = _extract_blocks(proxy_state)
 
     if not args.quiet and snapshot:
         summary = _format_summary(snapshot)
@@ -401,19 +447,19 @@ def _run(argv: list[str]) -> int:
     audit_path = cfg.effective_audit_log()
     if audit_path is not None:
         counts = {k: int(snapshot.get(k, 0)) for k in _SUMMARY_KEYS} if snapshot else {}
+        audit_event: dict[str, Any] = {
+            "ts": datetime.now(UTC).isoformat(),
+            "event": "run",
+            "cmd": Path(cmd[0]).name,
+            "exit_code": exit_code,
+            "proxy_enabled": proxy_enabled,
+            "guard_enabled": guard_enabled,
+            "counts": counts,
+        }
+        if blocks:
+            audit_event["blocks"] = blocks
         with contextlib.suppress(OSError, ConfigError):
-            append_audit_event(
-                audit_path,
-                {
-                    "ts": datetime.now(UTC).isoformat(),
-                    "event": "run",
-                    "cmd": Path(cmd[0]).name,
-                    "exit_code": exit_code,
-                    "proxy_enabled": proxy_enabled,
-                    "guard_enabled": guard_enabled,
-                    "counts": counts,
-                },
-            )
+            append_audit_event(audit_path, audit_event)
 
     return exit_code
 
@@ -446,6 +492,24 @@ def _cmd_up(argv: list[str]) -> int:
 def _cmd_down(argv: list[str]) -> int:
     argparse.ArgumentParser(prog="hedgerow down").parse_args(argv)
     rc, msg = daemon_down()
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(msg, file=stream)
+    return rc
+
+
+def _cmd_pause(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow pause")
+    parser.add_argument("duration", nargs="+", help="duration (15m, 1h, 2d) or 'until HH:MM'")
+    args = parser.parse_args(argv)
+    rc, msg = daemon_pause(" ".join(args.duration))
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(msg, file=stream)
+    return rc
+
+
+def _cmd_resume(argv: list[str]) -> int:
+    argparse.ArgumentParser(prog="hedgerow resume").parse_args(argv)
+    rc, msg = daemon_resume()
     stream = sys.stdout if rc == 0 else sys.stderr
     print(msg, file=stream)
     return rc
@@ -487,6 +551,8 @@ def _cmd_status(argv: list[str]) -> int:
     daemon_line = (
         f"running at {daemon['url']} (pid {daemon['pid']})" if daemon["running"] else "stopped"
     )
+    if daemon["running"] and daemon.get("paused"):
+        daemon_line += f" (paused until {daemon['paused_until']})"
     print(f"hedgerow {data['version']} (buckthorn {data['buckthorn']}, hayward {data['hayward']})")
     print(f"daemon: {daemon_line}")
     print(f"config: {data['config_source'] or 'built-in defaults'}")
@@ -526,6 +592,37 @@ def _cmd_shell_hook(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_shell_install(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow shell-install")
+    parser.add_argument("shell", choices=("zsh", "bash", "fish"))
+    parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--path", type=Path, default=None)
+    args = parser.parse_args(argv)
+    rc, msg = shell_install(
+        args.shell,
+        uninstall=args.uninstall,
+        dry_run=args.dry_run,
+        path=args.path,
+    )
+    stream = sys.stdout if rc == 0 else sys.stderr
+    print(msg, end="" if msg.endswith("\n") else "\n", file=stream)
+    return rc
+
+
+def _cmd_shell_status(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="hedgerow shell-status")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    data = collect_shell_status()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    for target in data["targets"]:
+        print(f"{target['name']}: {target['status']} ({target['path']})")
+    return 0
+
+
 def _cmd_config(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hedgerow config")
     sub = parser.add_subparsers(dest="action", required=True)
@@ -536,6 +633,10 @@ def _cmd_config(argv: list[str]) -> int:
     show_p.add_argument("--config", type=Path, default=None)
     show_p.add_argument("--no-config", action="store_true")
     show_p.add_argument("--json", action="store_true")
+    set_p = sub.add_parser("set", help="update a supported configuration key")
+    set_p.add_argument("key")
+    set_p.add_argument("value")
+    set_p.add_argument("--path", type=Path, default=None)
     args = parser.parse_args(argv)
 
     if args.action == "init":
@@ -547,6 +648,15 @@ def _cmd_config(argv: list[str]) -> int:
             print(f"hedgerow config init: {exc}", file=sys.stderr)
             return 2
         print(f"wrote {target}")
+        return 0
+
+    if args.action == "set":
+        try:
+            target, _cfg = update_user_config(args.key, args.value, path=args.path)
+        except (ConfigError, OSError) as exc:
+            print(f"hedgerow config set: {exc}", file=sys.stderr)
+            return 2
+        print(f"set {args.key} in {target}")
         return 0
 
     try:
@@ -814,7 +924,7 @@ def _cmd_allow(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         cfg = load_config(args.config, no_config=args.no_config)
-        target = args.allowlist or cfg.proxy.allowlist or Path(DEFAULT_ALLOWLIST_NAME)
+        target = args.allowlist or cfg.proxy.allowlist or (config_dir() / DEFAULT_ALLOWLIST_NAME)
         if args.action == "add":
             entry = add_allow_entry(
                 target,
@@ -927,12 +1037,20 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_up(rest)
     if head == "down":
         return _cmd_down(rest)
+    if head == "pause":
+        return _cmd_pause(rest)
+    if head == "resume":
+        return _cmd_resume(rest)
     if head == "status":
         return _cmd_status(rest)
     if head == "doctor":
         return _cmd_doctor(rest)
     if head == "shell-hook":
         return _cmd_shell_hook(rest)
+    if head == "shell-install":
+        return _cmd_shell_install(rest)
+    if head == "shell-status":
+        return _cmd_shell_status(rest)
     if head == "config":
         return _cmd_config(rest)
     if head == "log":
