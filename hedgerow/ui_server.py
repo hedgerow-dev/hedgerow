@@ -64,6 +64,7 @@ from hedgerow.daemon import (
     daemon_resume,
     daemon_state_path,
     daemon_up,
+    query_health,
     read_daemon_state,
     run_doctor,
     shell_install,
@@ -74,9 +75,12 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_DAEMON_RESPONSE_BYTES = 64 * 1024
 MAX_SESSIONS = 16
 REQUEST_TIMEOUT_SECONDS = 15.0
+UPLOAD_READ_TIMEOUT_S = 30.0
 DEFAULT_BOOTSTRAP_TTL_SECONDS = 60.0
 CONCURRENCY_LIMIT = 8
+UPLOAD_CONCURRENCY_LIMIT = 2
 SESSION_COOKIE_NAME = "hedgerow_ui_session"
+_CAPTURE_HOOK_LOCK = threading.Lock()
 
 _ALLOWED_FETCH_SITES = frozenset({"", "same-origin", "none"})
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
@@ -135,6 +139,22 @@ _MODEL_SUFFIXES = (
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _VALID_SHELLS = frozenset({"zsh", "bash", "fish", "powershell", "claude-code"})
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _match_artifact_suffix(filename: str) -> tuple[str | None, bool]:
+    lower = filename.lower()
+    for sfx in _PACKAGE_SUFFIXES:
+        if lower.endswith(sfx):
+            return sfx, True
+    for sfx in _MODEL_SUFFIXES:
+        if lower.endswith(sfx):
+            return sfx, False
+    return None, False
 
 
 def validate_loopback_host(host: str) -> str:
@@ -160,12 +180,29 @@ def _format_url_host(host: str) -> str:
 def _sanitize_filename(raw: str | None) -> str:
     if not raw:
         return "upload.bin"
-    normalized = raw.replace("\\", "/")
+    normalized = raw.replace("\\", "/").replace(":", "_")
     name = Path(normalized).name
-    name = _CONTROL_CHARS_RE.sub("", name).strip()
+    name = _CONTROL_CHARS_RE.sub("", name).rstrip(" .").strip()
     if not name or name in (".", ".."):
         return "upload.bin"
-    return name[:200]
+    matched_sfx, _is_pkg = _match_artifact_suffix(name)
+    if matched_sfx:
+        suffix_part = name[-len(matched_sfx) :]
+        stem_part = name[: -len(matched_sfx)]
+    else:
+        p = Path(name)
+        suffix_part = p.suffix
+        stem_part = p.stem if suffix_part else name
+    first_label = stem_part.split(".", 1)[0].rstrip(" ")
+    if first_label.upper() in _WINDOWS_RESERVED_STEMS:
+        stem_part = f"_{stem_part}"
+    if len(stem_part) + len(suffix_part) > 200:
+        max_stem = max(1, 200 - len(suffix_part))
+        stem_part = stem_part[:max_stem].rstrip(" .") or "upload"
+    result = f"{stem_part}{suffix_part}"
+    if not result or result in (".", ".."):
+        return "upload.bin"
+    return result
 
 
 def _severity_str(raw: Any) -> str:
@@ -242,6 +279,8 @@ def _fetch_daemon_events(since: int) -> tuple[int, list[dict[str, Any]], str]:
         with _loopback_no_redirect_opener().open(req, timeout=1.5) as resp:
             if resp.status != 200:
                 return 0, [], nonce
+            if resp.headers.get("X-Hedgerow-Proxy") != "active":
+                return 0, [], nonce
             if nonce:
                 resp_nonce = resp.headers.get("X-Hedgerow-Nonce") or ""
                 if not hmac.compare_digest(resp_nonce.encode("utf-8"), nonce.encode("utf-8")):
@@ -283,31 +322,26 @@ def _serialize_buckthorn_finding(finding: Any) -> dict[str, Any]:
     }
 
 
-def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any]]:
-    lower = filename.lower()
-    is_package = any(lower.endswith(sfx) for sfx in _PACKAGE_SUFFIXES)
-    is_model = any(lower.endswith(sfx) for sfx in _MODEL_SUFFIXES)
-    if not is_package and not is_model:
-        return 400, {"error": f"unsupported file extension for {filename}"}
+def _scrub_temp_path(text: str, tmp_dir: str, display_name: str) -> str:
+    if not tmp_dir or tmp_dir not in text:
+        return text
+    prefix = tmp_dir.rstrip(os.sep) + os.sep
+    return text.replace(prefix, "").replace(tmp_dir, display_name)
 
-    sha256_hex = hashlib.sha256(data).hexdigest()
-    tmp_dir = tempfile.mkdtemp(prefix="hedgerow-ui-scan-")
+
+def _scan_uploaded_file(
+    target: Path,
+    filename: str,
+    sha256_hex: str,
+    size_bytes: int,
+    *,
+    is_package: bool,
+    tmp_dir: str,
+) -> tuple[int, dict[str, Any]]:
     try:
-        os.chmod(tmp_dir, 0o700)
-        target = Path(tmp_dir) / filename
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(target, flags, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                fh.write(data)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-
         if is_package:
             scanner_name = "buckthorn"
-            findings = bkt_scan.scan_artifact(target, data=data)
+            findings = bkt_scan.scan_artifact(target, data=None)
             rules = [_serialize_buckthorn_finding(f) for f in findings]
         else:
             scanner_name = "hayward"
@@ -315,10 +349,12 @@ def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any
             scanner.report_unparsed_pickles = True
             findings = scanner.scan_file(target)
             rules = [_serialize_hayward_finding(f) for f in findings]
-    except Exception as exc:  # noqa: BLE001
-        return 500, {"error": f"scan failed: {exc}"}
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:  # noqa: BLE001
+        return 500, {"error": "scan failed"}
+
+    for r in rules:
+        r["message"] = _scrub_temp_path(r["message"], tmp_dir, filename)
+        r["member"] = _scrub_temp_path(r["member"], tmp_dir, filename)
 
     rules.sort(key=lambda r: (_SEVERITY_ORDER.get(r["severity"], 9), r["rule_id"], r["member"]))
     has_flag = any(not r["coverage_gap"] for r in rules)
@@ -333,11 +369,44 @@ def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any
     return 200, {
         "filename": filename,
         "sha256": sha256_hex,
-        "size_bytes": len(data),
+        "size_bytes": size_bytes,
         "scanner": scanner_name,
         "verdict": verdict,
         "rules": rules,
     }
+
+
+def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any]]:
+    matched_sfx, is_package = _match_artifact_suffix(filename)
+    if matched_sfx is None:
+        return 400, {"error": f"unsupported file extension for {filename}"}
+
+    sha256_hex = hashlib.sha256(data).hexdigest()
+    tmp_dir = tempfile.mkdtemp(prefix="hedgerow-ui-scan-")
+    try:
+        os.chmod(tmp_dir, 0o700)
+        target = Path(tmp_dir) / f"artifact{matched_sfx}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                fh.write(data)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return _scan_uploaded_file(
+            target,
+            filename,
+            sha256_hex,
+            len(data),
+            is_package=is_package,
+            tmp_dir=tmp_dir,
+        )
+    except Exception:  # noqa: BLE001
+        return 500, {"error": "scan failed"}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _collect_ui_shells() -> dict[str, Any]:
@@ -356,7 +425,11 @@ def _run_capture_hook(action: str, *, dry_run: bool) -> tuple[int, str]:
     path = _claude_settings_path()
     buf_out = io.StringIO()
     buf_err = io.StringIO()
-    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+    with (
+        _CAPTURE_HOOK_LOCK,
+        contextlib.redirect_stdout(buf_out),
+        contextlib.redirect_stderr(buf_err),
+    ):
         try:
             if action == "uninstall":
                 rc = bkt_hook.uninstall(path, dry_run=dry_run)
@@ -399,14 +472,30 @@ def _validate_optional_str(body: dict[str, Any], key: str) -> str | None:
     return cleaned or None
 
 
-def _restart_daemon_if_running(cfg: HedgerowConfig) -> bool:
-    st = read_daemon_state()
-    if st is None:
-        return False
-    daemon_down()
-    explicit = cfg.source if cfg.source is not None else None
-    rc, _msg = daemon_up(cfg, explicit_config=explicit)
-    return rc == 0
+def _restart_daemon_if_running(
+    ui_state: UIServerState, cfg: HedgerowConfig
+) -> tuple[bool, str | None]:
+    with ui_state.daemon_lock:
+        st = read_daemon_state()
+        if st is None:
+            return False, None
+        url = str(st.get("url") or "")
+        if not url or query_health(url, nonce=_state_nonce(st)) is None:
+            return False, None
+        parsed = urllib.parse.urlparse(url)
+        bind_host = parsed.hostname
+        try:
+            bind_port = parsed.port
+        except ValueError:
+            bind_port = None
+        stop_rc, stop_msg = daemon_down()
+        if stop_rc != 0:
+            return False, f"failed to stop daemon: {stop_msg}"
+        explicit = cfg.source if cfg.source is not None else None
+        rc, msg = daemon_up(cfg, host=bind_host, port=bind_port, explicit_config=explicit)
+        if rc != 0:
+            return False, msg
+        return True, None
 
 
 class UIServerState:
@@ -430,6 +519,8 @@ class UIServerState:
         self._config = config
         self.max_upload_bytes = max_upload_bytes
         self.work_sem = threading.BoundedSemaphore(concurrency_limit)
+        self.upload_sem = threading.BoundedSemaphore(UPLOAD_CONCURRENCY_LIMIT)
+        self.daemon_lock = threading.Lock()
         self._lock = threading.Lock()
         self._bootstrap_token = secrets.token_urlsafe(32)
         self._bootstrap_deadline = time.monotonic() + bootstrap_ttl
@@ -534,10 +625,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
         if is_html:
             self.send_header("Content-Security-Policy", _HTML_CSP)
-        if is_api:
-            self.send_header("Cache-Control", "no-store")
 
     def _send_bytes(
         self,
@@ -622,32 +712,88 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         morsel = jar.get(SESSION_COOKIE_NAME)
         return morsel.value if morsel is not None else None
 
-    def _read_exact_bounded(self, max_bytes: int) -> tuple[bytes | None, int | None]:
-        raw_len = self.headers.get("Content-Length")
-        if self.headers.get("Transfer-Encoding"):
+    def _parse_content_length(self, max_bytes: int) -> tuple[int | None, int | None]:
+        if self.headers.get_all("Transfer-Encoding"):
+            self.close_connection = True
             return None, 400
-        if raw_len is None:
-            return b"", None
-        try:
-            length = int(raw_len.strip())
-        except ValueError:
+        lengths = self.headers.get_all("Content-Length") or []
+        if not lengths:
+            return 0, None
+        if len(lengths) > 1:
+            self.close_connection = True
             return None, 400
-        if length < 0:
+        raw_len = lengths[0].strip()
+        if not (raw_len.isascii() and raw_len.isdigit()):
+            self.close_connection = True
             return None, 400
+        length = int(raw_len)
         if length > max_bytes:
             self.close_connection = True
             return None, 413
+        return length, None
+
+    def _read_exact_bounded(self, max_bytes: int) -> tuple[bytes | None, int | None]:
+        length, err_status = self._parse_content_length(max_bytes)
+        if err_status is not None or length is None:
+            return None, err_status or 400
         if length == 0:
             return b"", None
         chunks: list[bytes] = []
         remaining = length
         while remaining > 0:
-            chunk = self.rfile.read(min(remaining, 65536))
+            try:
+                chunk = self.rfile.read(min(remaining, 65536))
+            except (OSError, TimeoutError):
+                self.close_connection = True
+                return None, 400
             if not chunk:
+                self.close_connection = True
                 return None, 400
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks), None
+
+    def _stream_upload_to_file(
+        self, max_bytes: int, target: Path
+    ) -> tuple[int, str | None, int | None]:
+        length, err_status = self._parse_content_length(max_bytes)
+        if err_status is not None or length is None:
+            return 0, None, err_status or 400
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags, 0o600)
+        hasher = hashlib.sha256()
+        total = 0
+        remaining = length
+        deadline = time.monotonic() + UPLOAD_READ_TIMEOUT_S
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                while remaining > 0:
+                    if time.monotonic() > deadline:
+                        self.close_connection = True
+                        return 0, None, 408
+                    try:
+                        chunk = self.rfile.read(min(remaining, 65536))
+                    except TimeoutError:
+                        self.close_connection = True
+                        return 0, None, 408
+                    except OSError:
+                        self.close_connection = True
+                        return 0, None, 400
+                    if not chunk:
+                        self.close_connection = True
+                        return 0, None, 400
+                    total += len(chunk)
+                    if total > max_bytes:
+                        self.close_connection = True
+                        return 0, None, 413
+                    hasher.update(chunk)
+                    fh.write(chunk)
+                    remaining -= len(chunk)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return total, hasher.hexdigest(), None
 
     def _read_json_body(self) -> tuple[dict[str, Any] | None, int | None, str | None]:
         raw, err_status = self._read_exact_bounded(MAX_JSON_BODY_BYTES)
@@ -666,9 +812,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
 
     def _require_auth_get(self) -> bool:
         session_id = self._extract_session_cookie()
-        csrf = self.server.ui_state.lookup_session(session_id)
-        if csrf is None:
+        session_csrf = self.server.ui_state.lookup_session(session_id)
+        if session_csrf is None:
             self._send_json(401, {"error": "authentication required"})
+            return False
+        if not self._validate_fetch_site():
+            self._send_json(403, {"error": "cross-site request blocked"})
+            return False
+        presented_csrf = self.headers.get("X-CSRF-Token")
+        if not self.server.ui_state.verify_csrf(session_csrf, presented_csrf):
+            self._send_json(403, {"error": "invalid CSRF token"})
             return False
         return True
 
@@ -828,6 +981,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             return
 
         ui_state = self.server.ui_state
+        if path == "/api/scan-upload":
+            if not ui_state.upload_sem.acquire(blocking=False):
+                self._send_json(503, {"error": "upload queue busy, retry shortly"})
+                return
+            try:
+                self._handle_scan_upload()
+            finally:
+                ui_state.upload_sem.release()
+            return
+
         if not ui_state.work_sem.acquire(blocking=False):
             self._send_json(503, {"error": "server busy, retry shortly"})
             return
@@ -836,24 +999,61 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         finally:
             ui_state.work_sem.release()
 
+    def _handle_scan_upload(self) -> None:
+        ui_state = self.server.ui_state
+        length, err_status = self._parse_content_length(ui_state.max_upload_bytes)
+        if err_status is not None or length is None:
+            msg = (
+                f"upload exceeds {ui_state.max_upload_bytes} bytes"
+                if err_status == 413
+                else "invalid upload body"
+            )
+            self._send_json(err_status or 400, {"error": msg})
+            return
+        filename = _sanitize_filename(self.headers.get("X-Hedgerow-Filename"))
+        matched_sfx, is_package = _match_artifact_suffix(filename)
+        if matched_sfx is None:
+            self.close_connection = True
+            self._send_json(400, {"error": f"unsupported file extension for {filename}"})
+            return
+        tmp_dir = tempfile.mkdtemp(prefix="hedgerow-ui-scan-")
+        status = 500
+        payload: dict[str, Any] = {"error": "scan failed"}
+        try:
+            os.chmod(tmp_dir, 0o700)
+            target = Path(tmp_dir) / f"artifact{matched_sfx}"
+            size_bytes, sha256_hex, stream_err = self._stream_upload_to_file(
+                ui_state.max_upload_bytes, target
+            )
+            if stream_err is not None or sha256_hex is None:
+                if stream_err == 413:
+                    msg = f"upload exceeds {ui_state.max_upload_bytes} bytes"
+                elif stream_err == 408:
+                    msg = "upload timed out"
+                else:
+                    msg = "invalid upload body"
+                status = stream_err or 400
+                payload = {"error": msg}
+            else:
+                status, payload = _scan_uploaded_file(
+                    target,
+                    filename,
+                    sha256_hex,
+                    size_bytes,
+                    is_package=is_package,
+                    tmp_dir=tmp_dir,
+                )
+        except OSError:
+            self.close_connection = True
+            status = 500
+            payload = {"error": "scan failed"}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        self._send_json(status, payload)
+
     def _handle_gated_post(self, path: str) -> None:
         ui_state = self.server.ui_state
         cfg = ui_state.current_config()
-
-        if path == "/api/scan-upload":
-            raw, err_status = self._read_exact_bounded(ui_state.max_upload_bytes)
-            if err_status is not None or raw is None:
-                msg = (
-                    f"upload exceeds {ui_state.max_upload_bytes} bytes"
-                    if err_status == 413
-                    else "invalid upload body"
-                )
-                self._send_json(err_status or 400, {"error": msg})
-                return
-            filename = _sanitize_filename(self.headers.get("X-Hedgerow-Filename"))
-            status, payload = _scan_uploaded_bytes(filename, raw)
-            self._send_json(status, payload)
-            return
 
         body, err_status, err_msg = self._read_json_body()
         if err_status is not None or body is None:
@@ -934,8 +1134,15 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            restarted = _restart_daemon_if_running(cfg)
-            self._send_json(200, {"ok": True, "entry": entry, "daemon_restarted": restarted})
+            restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
+            resp_payload: dict[str, Any] = {
+                "ok": True,
+                "entry": entry,
+                "daemon_restarted": restarted,
+            }
+            if restart_error is not None:
+                resp_payload["restart_error"] = restart_error
+            self._send_json(200, resp_payload)
             return
 
         if path == "/api/allow/ack":
@@ -957,8 +1164,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            restarted = _restart_daemon_if_running(cfg)
-            self._send_json(200, {"ok": True, "entry": entry, "daemon_restarted": restarted})
+            restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
+            resp_payload = {"ok": True, "entry": entry, "daemon_restarted": restarted}
+            if restart_error is not None:
+                resp_payload["restart_error"] = restart_error
+            self._send_json(200, resp_payload)
             return
 
         if path == "/api/allow/remove":
@@ -978,18 +1188,34 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            restarted = _restart_daemon_if_running(cfg) if removed else False
-            self._send_json(200, {"ok": True, "removed": removed, "daemon_restarted": restarted})
+            if removed:
+                restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
+            else:
+                restarted, restart_error = False, None
+            resp_payload = {"ok": True, "removed": removed, "daemon_restarted": restarted}
+            if restart_error is not None:
+                resp_payload["restart_error"] = restart_error
+            self._send_json(200, resp_payload)
             return
 
         if path == "/api/config":
+            if ui_state.no_config and ui_state.explicit_config is None:
+                self._send_json(400, {"error": "cannot save config while running with --no-config"})
+                return
             try:
                 key = _validate_nonempty_str(body, "key")
                 raw_val = body.get("value")
                 if isinstance(raw_val, bool):
                     val_str = "true" if raw_val else "false"
                 elif isinstance(raw_val, list):
-                    val_str = ",".join(str(x) for x in raw_val)
+                    items: list[str] = []
+                    for item in raw_val:
+                        if not isinstance(item, str):
+                            raise ValueError("list values must contain only strings")
+                        if "," in item:
+                            raise ValueError("list values must not contain commas")
+                        items.append(item)
+                    val_str = ",".join(items)
                 elif raw_val is None:
                     val_str = ""
                 else:
@@ -1000,16 +1226,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            restarted = _restart_daemon_if_running(updated_cfg)
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "path": str(target),
-                    "config": updated_cfg.to_dict(),
-                    "daemon_restarted": restarted,
-                },
-            )
+            restarted, restart_error = _restart_daemon_if_running(ui_state, updated_cfg)
+            resp_payload = {
+                "ok": True,
+                "path": str(target),
+                "config": updated_cfg.to_dict(),
+                "daemon_restarted": restarted,
+            }
+            if restart_error is not None:
+                resp_payload["restart_error"] = restart_error
+            self._send_json(200, resp_payload)
             return
 
         if path == "/api/shells/preview":
@@ -1065,20 +1291,24 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            if "\x00" in raw_path:
+                self._send_json(400, {"error": "invalid path"})
+                return
             fmt = str(body.get("format") or "json").strip().lower()
             if fmt not in ("json", "sarif"):
                 self._send_json(400, {"error": "format must be 'json' or 'sarif'"})
                 return
-            candidate = Path(raw_path).expanduser()
-            if candidate.is_symlink():
-                self._send_json(400, {"error": "refusing symlink audit target"})
-                return
             try:
+                candidate = Path(raw_path).expanduser()
+                if candidate.is_symlink():
+                    self._send_json(400, {"error": "refusing symlink audit target"})
+                    return
                 resolved = candidate.resolve(strict=True)
-            except OSError as exc:
+                st = os.lstat(candidate)
+            except (OSError, ValueError, RuntimeError) as exc:
                 self._send_json(400, {"error": f"cannot access folder: {exc}"})
                 return
-            if not stat.S_ISDIR(os.lstat(candidate).st_mode):
+            if not stat.S_ISDIR(st.st_mode):
                 self._send_json(400, {"error": "audit target must be a directory"})
                 return
             if resolved == resolved.parent or resolved == Path("/"):

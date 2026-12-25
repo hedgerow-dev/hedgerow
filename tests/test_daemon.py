@@ -872,3 +872,80 @@ def test_daemon_up_uses_creationflags_on_windows(monkeypatch, tmp_path):
     assert "creationflags" in captured["kwargs"]
     assert captured["kwargs"]["creationflags"] == (0x200 | 0x8)
     assert "start_new_session" not in captured["kwargs"]
+
+
+def test_pid_alive_windows_uses_win32_api_not_os_kill(monkeypatch):
+    import ctypes
+    import types
+
+    closed: list[int] = []
+    state = {"handle": 123, "exit_code": 259, "get_ok": 1, "last_err": 0}
+
+    class _FakeKernel32:
+        class OpenProcess:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, access: int, inherit: bool, pid: int) -> int:
+                assert access == 0x1000
+                assert inherit is False
+                return state["handle"]
+
+        class GetExitCodeProcess:
+            argtypes = None
+            restype = None
+
+            def __new__(cls, handle: int, out_ptr: object) -> int:
+                if state["get_ok"]:
+                    ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = state["exit_code"]
+                return state["get_ok"]
+
+        class CloseHandle:
+            argtypes = None
+
+            def __new__(cls, handle: int) -> int:
+                closed.append(handle)
+                return 1
+
+        @staticmethod
+        def GetLastError() -> int:
+            return state["last_err"]
+
+    def _boom_kill(_pid: int, _sig: int) -> None:
+        raise AssertionError("os.kill must not be called on Windows")
+
+    monkeypatch.setattr(daemon_mod.os, "name", "nt")
+    monkeypatch.setattr(daemon_mod.os, "kill", _boom_kill)
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(kernel32=_FakeKernel32()), raising=False
+    )
+
+    assert daemon_mod._pid_alive(4242) is True
+    assert closed == [123]
+
+    state["exit_code"] = 0
+    assert daemon_mod._pid_alive(4242) is False
+    assert closed == [123, 123]
+
+    state["handle"] = 0
+    state["last_err"] = 5
+    assert daemon_mod._pid_alive(4242) is True
+
+    state["last_err"] = 87
+    assert daemon_mod._pid_alive(4242) is False
+
+
+def test_powershell_hook_windows_appdata_fallback_and_read_raw_state_symlink(tmp_path, capsys):
+    assert main(["shell-hook", "powershell"]) == 0
+    script = capsys.readouterr().out
+    assert '$IsWindows -or ($env:OS -eq "Windows_NT")' in script
+    assert 'Join-Path $HOME "AppData\\Local"' in script
+
+    real = tmp_path / "real.json"
+    real.write_text(
+        json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:8787"}), encoding="utf-8"
+    )
+    link = tmp_path / "daemon.json"
+    link.symlink_to(real)
+    assert daemon_mod._read_raw_state(real) is not None
+    assert daemon_mod._read_raw_state(link) is None

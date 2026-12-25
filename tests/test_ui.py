@@ -181,8 +181,14 @@ def test_auth_lifecycle_and_security_headers(
         )
         assert status == 401
 
-        # Authenticated GET succeeds
-        status, headers, raw = _raw_request(port, "GET", "/api/status", headers={"Cookie": cookie})
+        # Authenticated GET without X-CSRF-Token rejected (403)
+        status, _, _ = _raw_request(port, "GET", "/api/status", headers={"Cookie": cookie})
+        assert status == 403
+
+        # Authenticated GET with X-CSRF-Token succeeds
+        status, headers, raw = _raw_request(
+            port, "GET", "/api/status", headers={"Cookie": cookie, "X-CSRF-Token": csrf}
+        )
         assert status == 200
         assert headers["cache-control"] == "no-store"
         assert json.loads(raw.decode("utf-8"))["daemon"]["running"] is False
@@ -425,12 +431,12 @@ def test_daemon_nonce_never_exposed_in_status(
                 "nonce": secret_nonce,
             },
         )
-        cookie, _csrf = _auth_session(server.bound_port, state.bootstrap_token)
+        cookie, csrf = _auth_session(server.bound_port, state.bootstrap_token)
         status, _, raw = _raw_request(
             server.bound_port,
             "GET",
             "/api/status?since=0",
-            headers={"Cookie": cookie},
+            headers={"Cookie": cookie, "X-CSRF-Token": csrf},
         )
         assert status == 200
         raw_text = raw.decode("utf-8")
@@ -472,7 +478,9 @@ def test_ui_shells_powershell_preview_and_apply(
             "Sec-Fetch-Site": "same-origin",
         }
 
-        status, _, raw = _raw_request(port, "GET", "/api/shells", headers={"Cookie": cookie})
+        status, _, raw = _raw_request(
+            port, "GET", "/api/shells", headers={"Cookie": cookie, "X-CSRF-Token": csrf}
+        )
         assert status == 200
         by_id = {t["id"]: t for t in json.loads(raw.decode("utf-8"))["targets"]}
         assert "powershell" in by_id
@@ -505,6 +513,193 @@ def test_ui_shells_powershell_preview_and_apply(
         assert "Invoke-Expression (hedgerow shell-hook powershell | Out-String)" in (
             ps_profile.read_text(encoding="utf-8")
         )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def _raw_socket_http(port: int, payload: bytes) -> tuple[int, dict[str, str], bytes]:
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+        sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split(" ", 2)[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def test_http_framing_and_static_cache_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, state, thread = _start_test_ui(tmp_path, monkeypatch)
+    try:
+        port = server.bound_port
+        # Static assets include Cache-Control: no-store
+        status, headers, _ = _raw_request(port, "GET", "/app.js")
+        assert status == 200
+        assert headers["cache-control"] == "no-store"
+
+        cookie, csrf = _auth_session(port, state.bootstrap_token)
+        common = (
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Cookie: {cookie}\r\n"
+            f"X-CSRF-Token: {csrf}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\n"
+            f"Sec-Fetch-Site: same-origin\r\n"
+            "Content-Type: application/json\r\n"
+        )
+
+        # Duplicate Content-Length rejected with Connection: close
+        dup_req = (
+            f"POST /api/cache/clear HTTP/1.1\r\n{common}"
+            "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+        ).encode("latin-1")
+        status, headers, _ = _raw_socket_http(port, dup_req)
+        assert status == 400
+        assert headers.get("connection", "").lower() == "close"
+
+        # Invalid Content-Length forms rejected with Connection: close
+        for bad_cl in ("+2", "1_0", "-1"):
+            bad_req = (
+                f"POST /api/cache/clear HTTP/1.1\r\n{common}Content-Length: {bad_cl}\r\n\r\n{{}}"
+            ).encode("latin-1")
+            status, headers, _ = _raw_socket_http(port, bad_req)
+            assert status == 400
+            assert headers.get("connection", "").lower() == "close"
+
+        # Transfer-Encoding: chunked rejected with Connection: close
+        te_req = (
+            f"POST /api/cache/clear HTTP/1.1\r\n{common}"
+            "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"
+        ).encode("latin-1")
+        status, headers, _ = _raw_socket_http(port, te_req)
+        assert status == 400
+        assert headers.get("connection", "").lower() == "close"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_audit_nul_byte_and_config_no_config_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, state, thread = _start_test_ui(tmp_path, monkeypatch)
+    try:
+        port = server.bound_port
+        cookie, csrf = _auth_session(port, state.bootstrap_token)
+        auth_headers = {
+            "Cookie": cookie,
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf,
+            "Origin": f"http://127.0.0.1:{port}",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
+        # NUL byte in audit path returns 400 cleanly
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/audit",
+            body=json.dumps({"path": "/tmp/bad\x00path"}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        assert status == 400
+        assert "invalid path" in json.loads(raw.decode("utf-8"))["error"]
+
+        # POST /api/config rejected when running with --no-config
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/config",
+            body=json.dumps({"key": "guard.mode", "value": "warn"}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        assert status == 400
+        assert "no-config" in json.loads(raw.decode("utf-8"))["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_sanitize_filename_reserved_and_upload_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hedgerow import ui_server as ui_mod
+
+    assert ui_mod._sanitize_filename("CON.pkl") == "_CON.pkl"
+    assert ui_mod._sanitize_filename("lpt1.tar.gz") == "_lpt1.tar.gz"
+    assert ui_mod._sanitize_filename("NUL.whl...   ") == "_NUL.whl"
+    assert ui_mod._sanitize_filename("C:dir\\evil.pkl") == "evil.pkl"
+    long_name = "a" * 250 + ".tar.gz"
+    sanitized_long = ui_mod._sanitize_filename(long_name)
+    assert len(sanitized_long) <= 200
+    assert sanitized_long.endswith(".tar.gz")
+
+    created_dirs: list[Path] = []
+    real_mkdtemp = ui_mod.tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        d = real_mkdtemp(*args, **kwargs)
+        created_dirs.append(Path(d))
+        return d
+
+    monkeypatch.setattr(ui_mod.tempfile, "mkdtemp", tracking_mkdtemp)
+
+    server, state, thread = _start_test_ui(tmp_path, monkeypatch, max_upload_bytes=1024)
+    try:
+        port = server.bound_port
+        cookie, csrf = _auth_session(port, state.bootstrap_token)
+        auth_headers = {
+            "Cookie": cookie,
+            "X-CSRF-Token": csrf,
+            "Origin": f"http://127.0.0.1:{port}",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
+        # Valid reserved filename preserves suffix and cleans temp dir
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/scan-upload",
+            body=_malicious_pickle_bytes(),
+            headers={**auth_headers, "X-Hedgerow-Filename": "CON.pkl"},
+        )
+        assert status == 200
+        payload = json.loads(raw.decode("utf-8"))
+        assert payload["filename"] == "_CON.pkl"
+        assert payload["verdict"] == "flagged"
+        assert created_dirs
+        for d in created_dirs:
+            assert not d.exists()
+
+        # Oversized streaming upload returns 413 with Connection: close and creates no leftover dirs
+        status, headers, _ = _raw_request(
+            port,
+            "POST",
+            "/api/scan-upload",
+            body=b"A" * 2048,
+            headers={**auth_headers, "X-Hedgerow-Filename": "big.pkl"},
+        )
+        assert status == 413
+        assert headers.get("connection", "").lower() == "close"
+        for d in created_dirs:
+            assert not d.exists()
     finally:
         server.shutdown()
         server.server_close()

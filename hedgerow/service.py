@@ -6,6 +6,8 @@ import os
 import plistlib
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ SERVICE_PLATFORMS = ("systemd", "launchd", "windows")
 _SYSTEMD_UNIT_NAME = "hedgerow.service"
 _LAUNCHD_LABEL = "dev.hedgerow.daemon"
 _WIN_TASK_NAME = "HedgerowDaemon"
+_WIN_TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -58,6 +61,10 @@ def _refuse_symlinks_under(target: Path, base: Path) -> None:
 def _service_target(plat: str, home: Path | None = None) -> tuple[Path, Path | None]:
     base = (home or Path.home()).expanduser()
     if plat == "systemd":
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_cfg and home is None:
+            cfg_base = Path(xdg_cfg).expanduser()
+            return cfg_base, cfg_base / "systemd" / "user" / _SYSTEMD_UNIT_NAME
         return base, base / ".config" / "systemd" / "user" / _SYSTEMD_UNIT_NAME
     if plat == "launchd":
         return base, base / "Library" / "LaunchAgents" / f"{_LAUNCHD_LABEL}.plist"
@@ -79,15 +86,18 @@ def _serve_argv(python_exe: str, config_path: Path | None = None) -> list[str]:
     return argv
 
 
+def _escape_systemd_arg(arg: str) -> str:
+    return arg.replace("\\", "\\\\").replace("%", "%%").replace("$", "$$")
+
+
 def _render_systemd_unit(serve_argv: list[str]) -> str:
-    exe = serve_argv[0]
-    rest = serve_argv[1:]
-    parts = [f'"{exe}"']
-    for item in rest:
-        if any(ch.isspace() for ch in item):
-            parts.append(f'"{item}"')
+    parts = [f'"{_escape_systemd_arg(serve_argv[0])}"']
+    for item in serve_argv[1:]:
+        escaped = _escape_systemd_arg(item)
+        if escaped != item or any(ch.isspace() for ch in item):
+            parts.append(f'"{escaped}"')
         else:
-            parts.append(item)
+            parts.append(escaped)
     exec_start = " ".join(parts)
     return (
         "[Unit]\n"
@@ -118,28 +128,36 @@ def _render_launchd_plist(serve_argv: list[str]) -> str:
     return plistlib.dumps(payload, sort_keys=False).decode("utf-8")
 
 
-def _windows_create_cmd(serve_argv: list[str]) -> list[str]:
-    exe = serve_argv[0]
-    rest = serve_argv[1:]
-    tr_parts = [f'"{exe}"']
-    for item in rest:
-        if any(ch.isspace() for ch in item):
-            tr_parts.append(f'"{item}"')
-        else:
-            tr_parts.append(item)
-    return [
-        "schtasks",
-        "/Create",
-        "/F",
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "LIMITED",
-        "/TN",
-        _WIN_TASK_NAME,
-        "/TR",
-        " ".join(tr_parts),
-    ]
+def _render_windows_task_xml(serve_argv: list[str]) -> str:
+    task = ET.Element("Task", {"version": "1.2", "xmlns": _WIN_TASK_NS})
+    reg = ET.SubElement(task, "RegistrationInfo")
+    ET.SubElement(reg, "Description").text = "Hedgerow local package and model security proxy"
+
+    triggers = ET.SubElement(task, "Triggers")
+    logon = ET.SubElement(triggers, "LogonTrigger")
+    ET.SubElement(logon, "Enabled").text = "true"
+
+    principals = ET.SubElement(task, "Principals")
+    principal = ET.SubElement(principals, "Principal", {"id": "Author"})
+    ET.SubElement(principal, "LogonType").text = "InteractiveToken"
+    ET.SubElement(principal, "RunLevel").text = "LeastPrivilege"
+
+    settings = ET.SubElement(task, "Settings")
+    ET.SubElement(settings, "MultipleInstancesPolicy").text = "IgnoreNew"
+    ET.SubElement(settings, "DisallowStartIfOnBatteries").text = "false"
+    ET.SubElement(settings, "StopIfGoingOnBatteries").text = "false"
+    ET.SubElement(settings, "StartWhenAvailable").text = "true"
+    ET.SubElement(settings, "ExecutionTimeLimit").text = "PT0S"
+    ET.SubElement(settings, "Enabled").text = "true"
+
+    actions = ET.SubElement(task, "Actions", {"Context": "Author"})
+    exec_el = ET.SubElement(actions, "Exec")
+    ET.SubElement(exec_el, "Command").text = serve_argv[0]
+    if len(serve_argv) > 1:
+        ET.SubElement(exec_el, "Arguments").text = subprocess.list2cmdline(serve_argv[1:])
+
+    ET.indent(task, space="  ")
+    return ET.tostring(task, encoding="unicode")
 
 
 def _run_cmd(runner: Runner, cmd: list[str]) -> tuple[int, str]:
@@ -160,6 +178,23 @@ def _launchd_domain() -> str:
     return f"gui/{uid}"
 
 
+def _is_absent_service_error(plat: str, msg: str) -> bool:
+    low = msg.lower()
+    if plat == "launchd":
+        markers = (
+            "could not find service",
+            "no such process",
+            "no such file",
+            "not found",
+            "input/output error",
+        )
+    elif plat == "systemd":
+        markers = ("not loaded", "no such file", "does not exist", "not found")
+    else:
+        markers = ("cannot find the file", "does not exist", "cannot find")
+    return any(m in low for m in markers)
+
+
 def service_install(
     platform: str = "auto",
     *,
@@ -178,10 +213,29 @@ def service_install(
         return 2, str(exc)
 
     if plat == "windows":
-        cmd = _windows_create_cmd(serve_argv)
+        xml_content = _render_windows_task_xml(serve_argv)
         if dry_run:
-            return 0, f"would run: {' '.join(cmd)}"
-        rc, msg = _run_cmd(runner, cmd)
+            return (
+                0,
+                f"would run: schtasks /Create /TN {_WIN_TASK_NAME} /XML <temp.xml> /F\n"
+                f"{xml_content}",
+            )
+        fd, tmp_xml_name = tempfile.mkstemp(prefix="hedgerow-task-", suffix=".xml")
+        tmp_xml = Path(tmp_xml_name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
+                fh.write(
+                    ('<?xml version="1.0" encoding="UTF-16"?>\n' + xml_content).encode("utf-16")
+                )
+            cmd = ["schtasks", "/Create", "/TN", _WIN_TASK_NAME, "/XML", str(tmp_xml), "/F"]
+            rc, msg = _run_cmd(runner, cmd)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            tmp_xml.unlink(missing_ok=True)
         if rc != 0:
             return rc, msg
         return 0, f"installed Windows scheduled task {_WIN_TASK_NAME}"
@@ -193,6 +247,7 @@ def service_install(
     except ConfigError as exc:
         return 2, str(exc)
 
+    pre_cmds: list[list[str]] = []
     if plat == "systemd":
         content = _render_systemd_unit(serve_argv)
         cmds = [
@@ -201,20 +256,30 @@ def service_install(
         ]
     else:
         content = _render_launchd_plist(serve_argv)
+        pre_cmds = [["launchctl", "bootout", _launchd_domain(), str(target)]]
         cmds = [["launchctl", "bootstrap", _launchd_domain(), str(target)]]
 
     if dry_run:
-        cmd_preview = "\n".join(f"would run: {' '.join(c)}" for c in cmds)
+        cmd_preview = "\n".join(f"would run: {' '.join(c)}" for c in (*pre_cmds, *cmds))
         return 0, f"would write {target}:\n{content}{cmd_preview}"
 
+    existed = target.exists()
     try:
         write_private_text(target, content, force=True, mode=0o644)
     except (ConfigError, OSError) as exc:
         return 2, str(exc)
 
+    for cmd in pre_cmds:
+        _run_cmd(runner, cmd)
+
     for cmd in cmds:
         rc, msg = _run_cmd(runner, cmd)
         if rc != 0:
+            if not existed:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return rc, msg
     return 0, f"installed {plat} service at {target}"
 
@@ -239,6 +304,8 @@ def service_uninstall(
             return 0, f"would run: {' '.join(cmd)}"
         rc, msg = _run_cmd(runner, cmd)
         if rc != 0:
+            if _is_absent_service_error(plat, msg):
+                return 0, f"Windows scheduled task {_WIN_TASK_NAME} not installed"
             return rc, msg
         return 0, f"removed Windows scheduled task {_WIN_TASK_NAME}"
 
@@ -263,6 +330,8 @@ def service_uninstall(
     except OSError as exc:
         return 2, f"failed to remove {target}: {exc}"
     if rc != 0:
+        if _is_absent_service_error(plat, msg):
+            return 0, f"removed {plat} service at {target}"
         return rc, msg
     return 0, f"removed {plat} service at {target}"
 

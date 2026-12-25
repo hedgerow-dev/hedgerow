@@ -171,11 +171,11 @@ def test_service_launchd_plist_round_trip_and_xml_safety(tmp_path: Path) -> None
         "--config",
         str(cfg_file.resolve()),
     ]
-    assert len(runner.calls) == 1
-    cmd, kw = runner.calls[0]
+    assert len(runner.calls) == 2
     uid = os.getuid() if hasattr(os, "getuid") else 0
-    assert cmd == ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)]
-    assert kw["shell"] is False
+    assert runner.calls[0][0] == ["launchctl", "bootout", f"gui/{uid}", str(plist_path)]
+    assert runner.calls[1][0] == ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)]
+    assert runner.calls[1][1]["shell"] is False
 
     # Status reports installed.
     st = service_status("launchd", home=fake_home, runner=_RecordingRunner(returncode=0))
@@ -193,7 +193,9 @@ def test_service_launchd_plist_round_trip_and_xml_safety(tmp_path: Path) -> None
 def test_service_windows_schtasks_and_pythonw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_bin = tmp_path / "Python"
+    import xml.etree.ElementTree as ET
+
+    fake_bin = tmp_path / "Python 3.12"
     fake_bin.mkdir()
     fake_py = fake_bin / "python.exe"
     fake_pyw = fake_bin / "pythonw.exe"
@@ -201,33 +203,56 @@ def test_service_windows_schtasks_and_pythonw(
     fake_pyw.write_bytes(b"")
     monkeypatch.setattr(sys, "executable", str(fake_py))
 
-    # Dry-run shows schtasks argv and prefers pythonw.exe.
+    # Long config path with spaces and % (>261 chars total).
+    deep_dir = tmp_path / ("long_segment_" * 16 + "100%dir")
+    deep_dir.mkdir(parents=True)
+    cfg_file = deep_dir / "config.toml"
+    cfg_file.write_text("[proxy]\nenabled = true\n", encoding="utf-8")
+
+    # Dry-run shows XML task and prefers pythonw.exe.
     dry_runner = _RecordingRunner()
-    rc, msg = service_install("windows", dry_run=True, runner=dry_runner)
+    rc, msg = service_install("windows", dry_run=True, config_path=cfg_file, runner=dry_runner)
     assert rc == 0
     assert dry_runner.calls == []
-    assert "schtasks /Create /F /SC ONLOGON /RL LIMITED /TN HedgerowDaemon /TR" in msg
-    assert str(fake_pyw) in msg
+    assert "schtasks /Create /TN HedgerowDaemon /XML <temp.xml> /F" in msg
+    xml_body = msg.split("\n", 1)[1]
+    root = ET.fromstring(xml_body)
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.find(".//t:LogonTrigger", ns) is not None
+    assert root.findtext(".//t:Principal/t:RunLevel", namespaces=ns) == "LeastPrivilege"
+    assert root.findtext(".//t:Exec/t:Command", namespaces=ns) == str(fake_pyw)
+    args_text = root.findtext(".//t:Exec/t:Arguments", namespaces=ns) or ""
+    assert "100%dir" in args_text
+    assert len(args_text) > 261
 
-    runner = _RecordingRunner()
-    rc, _ = service_install("windows", runner=runner)
+    captured_xml_paths: list[Path] = []
+    captured_xml_text: list[str] = []
+
+    class _CapturingRunner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            self.calls.append((list(cmd), dict(kwargs)))
+            if "/XML" in cmd:
+                xml_path = Path(cmd[cmd.index("/XML") + 1])
+                captured_xml_paths.append(xml_path)
+                captured_xml_text.append(xml_path.read_bytes().decode("utf-16"))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    runner = _CapturingRunner()
+    rc, _ = service_install("windows", config_path=cfg_file, runner=runner)
     assert rc == 0
     assert len(runner.calls) == 1
     cmd, kw = runner.calls[0]
-    assert cmd[:9] == [
-        "schtasks",
-        "/Create",
-        "/F",
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "LIMITED",
-        "/TN",
-        "HedgerowDaemon",
-    ]
-    assert cmd[9] == "/TR"
-    assert f'"{fake_pyw}" -P -m hedgerow _serve' == cmd[10]
+    assert cmd[:5] == ["schtasks", "/Create", "/TN", "HedgerowDaemon", "/XML"]
+    assert cmd[6] == "/F"
     assert kw["shell"] is False
+    # Temp XML file exists with valid UTF-16 content during call and is deleted afterwards.
+    assert len(captured_xml_paths) == 1
+    assert not captured_xml_paths[0].exists()
+    assert "LeastPrivilege" in captured_xml_text[0]
+    assert "LogonTrigger" in captured_xml_text[0]
 
     # Status queries task name.
     st_runner = _RecordingRunner(returncode=0)
@@ -242,6 +267,64 @@ def test_service_windows_schtasks_and_pythonw(
     rc, _ = service_uninstall("windows", runner=un_runner)
     assert rc == 0
     assert un_runner.calls[0][0] == ["schtasks", "/Delete", "/F", "/TN", "HedgerowDaemon"]
+
+
+def test_service_systemd_escaping_and_xdg_config_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    special_exe = "/opt/py%$dir\\bin/python3"
+    unit = service_mod._render_systemd_unit(
+        [special_exe, "-P", "-m", "hedgerow", "_serve", "--config", "/tmp/100%$a\\b/cfg.toml"]
+    )
+    assert 'ExecStart="/opt/py%%$$dir\\\\bin/python3"' in unit
+    assert '"/tmp/100%%$$a\\\\b/cfg.toml"' in unit
+
+    xdg_cfg = tmp_path / "custom_xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
+    base, target = service_mod._service_target("systemd", home=None)
+    assert base == xdg_cfg
+    assert target == xdg_cfg / "systemd" / "user" / "hedgerow.service"
+
+
+def test_service_rollback_idempotent_launchd_and_absent_uninstall(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    unit_path = fake_home / ".config" / "systemd" / "user" / "hedgerow.service"
+    plist_path = fake_home / "Library" / "LaunchAgents" / "dev.hedgerow.daemon.plist"
+
+    # Failed systemd install rolls back newly created unit file.
+    fail_runner = _RecordingRunner(returncode=1, stderr="systemctl failed")
+    rc, _ = service_install("systemd", home=fake_home, runner=fail_runner)
+    assert rc == 1
+    assert not unit_path.exists()
+
+    # Idempotent launchd reinstall runs bootout (ignoring failure) before bootstrap.
+    calls: list[list[str]] = []
+
+    def _launchd_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[1] == "bootout":
+            return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="No such process")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc, _ = service_install("launchd", home=fake_home, runner=_launchd_runner)
+    assert rc == 0
+    assert plist_path.is_file()
+    assert calls[0][1] == "bootout"
+    assert calls[1][1] == "bootstrap"
+
+    # Uninstall treats already-unloaded launchd/systemd service as exit 0 after removing file.
+    absent_launchd = _RecordingRunner(returncode=113, stderr="Could not find service")
+    rc, _ = service_uninstall("launchd", home=fake_home, runner=absent_launchd)
+    assert rc == 0
+    assert not plist_path.exists()
+
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text("[Unit]\n", encoding="utf-8")
+    absent_systemd = _RecordingRunner(returncode=5, stderr="Unit hedgerow.service not loaded.")
+    rc, _ = service_uninstall("systemd", home=fake_home, runner=absent_systemd)
+    assert rc == 0
+    assert not unit_path.exists()
 
 
 def test_service_refuses_symlinks_and_bad_executable(

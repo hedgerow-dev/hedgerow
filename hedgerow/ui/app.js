@@ -88,15 +88,23 @@ function showToast(message, tone = "ok") {
   showBanner("toast-banner", message, tone, 4500);
 }
 
+const CSRF_STORAGE_KEY = "hedgerow_ui_csrf";
+
 async function apiGet(path) {
+  const headers = { Accept: "application/json" };
+  if (state.csrfToken) {
+    headers["X-CSRF-Token"] = state.csrfToken;
+  }
   const res = await fetch(path, {
     method: "GET",
     credentials: "same-origin",
-    headers: { Accept: "application/json" },
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -147,7 +155,7 @@ async function apiUpload(file) {
 
 function neutralizeCsvCell(value) {
   const str = String(value === null || value === undefined ? "" : value);
-  const trimmedStart = str.replace(/^[\t\r\n ]+/, "");
+  const trimmedStart = str.replace(/^[\s\uFEFF\u00A0]+/, "");
   const needsQuote =
     /^[=+\-@\t\r\n]/.test(str) || /^[=+\-@]/.test(trimmedStart);
   const safe = needsQuote ? "'" + str : str;
@@ -225,7 +233,9 @@ function parsePackageSpec(artifact) {
   if (wheelMatch) {
     return { pkg: wheelMatch[1].replace(/_/g, "-"), version: wheelMatch[2] };
   }
-  const tarMatch = raw.match(/^([A-Za-z0-9._-]+)-([0-9][A-Za-z0-9.+_-]*)\.(tar\.gz|tgz|zip)$/);
+  const tarMatch = raw.match(
+    /^([A-Za-z0-9._-]+)-([0-9][A-Za-z0-9.+_-]*)\.(tar\.gz|tar\.bz2|tar\.xz|tgz|zip|nupkg|vsix)$/
+  );
   if (tarMatch) {
     return { pkg: tarMatch[1], version: tarMatch[2] };
   }
@@ -1224,7 +1234,7 @@ async function bootstrap() {
   bindEvents();
 
   const rawHash = window.location.hash || "";
-  const match = rawHash.match(/token=([^&]+)/);
+  const match = rawHash.match(/^#?(?:.*&)?token=([^&]+)/);
   if (rawHash) {
     window.history.replaceState(null, "", window.location.pathname || "/");
   }
@@ -1235,6 +1245,13 @@ async function bootstrap() {
       const data = await apiPost("/api/auth/session", { token });
       state.csrfToken = data.csrf_token || "";
       state.authenticated = Boolean(state.csrfToken);
+      if (state.csrfToken) {
+        try {
+          window.sessionStorage.setItem(CSRF_STORAGE_KEY, state.csrfToken);
+        } catch {
+          // Storage unavailable
+        }
+      }
     } catch (err) {
       showBanner(
         "auth-banner",
@@ -1245,13 +1262,42 @@ async function bootstrap() {
       return;
     }
   } else {
-    showBanner(
-      "auth-banner",
-      "Missing bootstrap token. Open the one-time URL printed by hedgerow ui.",
-      "error"
-    );
-    document.getElementById("status-label").textContent = "Locked";
-    return;
+    let storedCsrf = "";
+    try {
+      storedCsrf = window.sessionStorage.getItem(CSRF_STORAGE_KEY) || "";
+    } catch {
+      storedCsrf = "";
+    }
+    if (storedCsrf) {
+      state.csrfToken = storedCsrf;
+      state.authenticated = true;
+      try {
+        await apiGet("/api/status?since=0");
+      } catch (err) {
+        state.csrfToken = "";
+        state.authenticated = false;
+        try {
+          window.sessionStorage.removeItem(CSRF_STORAGE_KEY);
+        } catch {
+          // Storage unavailable
+        }
+        showBanner(
+          "auth-banner",
+          `${err.message}. Reopen the one-time URL printed by hedgerow ui.`,
+          "error"
+        );
+        document.getElementById("status-label").textContent = "Locked";
+        return;
+      }
+    } else {
+      showBanner(
+        "auth-banner",
+        "Missing bootstrap token. Open the one-time URL printed by hedgerow ui.",
+        "error"
+      );
+      document.getElementById("status-label").textContent = "Locked";
+      return;
+    }
   }
 
   await Promise.all([pollStatus(), loadAuditLog()]);

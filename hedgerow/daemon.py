@@ -82,7 +82,30 @@ _HOOK_PROBE_PY = (
     "        and parsed.scheme in ('http', 'https')\n"
     "        and host in ('127.0.0.1', 'localhost', '::1')\n"
     "    ):\n"
-    "        os.kill(pid, 0)\n"
+    "        if os.name == 'nt':\n"
+    "            import ctypes\n"
+    "            k = ctypes.windll.kernel32\n"
+    "            k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]\n"
+    "            k.OpenProcess.restype = ctypes.c_void_p\n"
+    "            k.GetExitCodeProcess.argtypes = [\n"
+    "                ctypes.c_void_p,\n"
+    "                ctypes.POINTER(ctypes.c_uint32),\n"
+    "            ]\n"
+    "            k.GetExitCodeProcess.restype = ctypes.c_int\n"
+    "            k.CloseHandle.argtypes = [ctypes.c_void_p]\n"
+    "            h = k.OpenProcess(0x1000, False, pid)\n"
+    "            if not h:\n"
+    "                if k.GetLastError() != 5:\n"
+    "                    raise SystemExit(0)\n"
+    "            else:\n"
+    "                try:\n"
+    "                    ec = ctypes.c_uint32(0)\n"
+    "                    if not k.GetExitCodeProcess(h, ctypes.byref(ec)) or ec.value != 259:\n"
+    "                        raise SystemExit(0)\n"
+    "                finally:\n"
+    "                    k.CloseHandle(h)\n"
+    "        else:\n"
+    "            os.kill(pid, 0)\n"
     "        ps = d.get('paused_until')\n"
     "        if isinstance(ps, str) and ps:\n"
     "            try:\n"
@@ -192,7 +215,26 @@ def query_health(url: str, timeout: float = 1.5, nonce: str | None = None) -> di
 def _pid_alive(pid: int) -> bool:
     if not _valid_pid(pid):
         return False
-    if os.name != "nt" and hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+    if os.name == "nt":
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return k32.GetLastError() == 5
+        try:
+            exit_code = ctypes.c_uint32(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            k32.CloseHandle(handle)
+    if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
         try:
             waited_pid, _status = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
@@ -211,15 +253,11 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _read_raw_state(path: Path) -> dict[str, Any] | None:
-    if not path.exists() or path.is_symlink():
-        return None
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_HEALTH_BYTES:
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = read_regular_file_bytes(path, "daemon state", _MAX_HEALTH_BYTES)
+        data = json.loads(raw.decode("utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    except (ConfigError, OSError, ValueError):
         return None
 
 
@@ -344,22 +382,36 @@ def _daemon_lock():
         raise ConfigError(f"refusing symlink daemon lock: {lock_file}")
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_file, flags, 0o600)
+    locked = False
     try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
             yield
         elif msvcrt is not None:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + 10.0
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise OSError(
+                            f"timed out acquiring daemon lock {lock_file}: {exc}"
+                        ) from exc
+                    time.sleep(0.05)
             yield
     finally:
-        if fcntl is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        elif msvcrt is not None:
-            with contextlib.suppress(OSError):
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        if locked:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
 
 
@@ -910,8 +962,10 @@ def render_shell_hook(shell: str) -> str:
             "            $env:XDG_STATE_HOME",
             "        } elseif (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) {",
             "            $env:LOCALAPPDATA",
+            '        } elseif ($IsWindows -or ($env:OS -eq "Windows_NT")) {',
+            '            Join-Path $HOME "AppData\\Local"',
             "        } else {",
-            '            Join-Path $HOME ".local\\state"',
+            '            Join-Path $HOME ".local/state"',
             "        }",
             '        $stateFile = Join-Path (Join-Path $baseState "hedgerow") "daemon.json"',
             "        if (Test-Path -LiteralPath $stateFile -PathType Leaf) {",
@@ -1038,6 +1092,18 @@ def shell_install(
         return 2, f"refusing symlink: {target}"
     if target.parent.is_symlink():
         return 2, f"refusing symlink directory: {target.parent}"
+    home = Path.home().expanduser()
+    try:
+        target.relative_to(home)
+        under_home = True
+    except ValueError:
+        under_home = False
+    if under_home:
+        cur = target.parent
+        while cur != home and cur != cur.parent:
+            if cur.is_symlink():
+                return 2, f"refusing symlink directory: {cur}"
+            cur = cur.parent
 
     file_mode = 0o644
     if target.exists():
