@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-enum BrandTheme {
+public enum BrandTheme {
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let match = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .aqua, .vibrantLight])
@@ -21,36 +21,36 @@ enum BrandTheme {
         return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
 
-    static let background = adaptive(light: hex(0xFCF3E3), dark: hex(0x0A1922))
-    static let subtleSurface = adaptive(light: hex(0xF7ECDD), dark: hex(0x102430))
-    static let card = adaptive(light: hex(0xFFF8EE), dark: hex(0x152E3C))
-    static let border = adaptive(
+    public static let background = adaptive(light: hex(0xFCF3E3), dark: hex(0x0A1922))
+    public static let subtleSurface = adaptive(light: hex(0xF7ECDD), dark: hex(0x102430))
+    public static let card = adaptive(light: hex(0xFFF8EE), dark: hex(0x152E3C))
+    public static let border = adaptive(
         light: hex(0x013D5A, alpha: 0.14),
         dark: hex(0xFCF3E3, alpha: 0.12)
     )
-    static let primaryInk = adaptive(light: hex(0x013D5A), dark: hex(0xFCF3E3))
-    static let mutedInk = adaptive(light: hex(0x4E6470), dark: hex(0x9CB1BC))
-    static let protected = adaptive(light: hex(0x2E6830), dark: hex(0x68B26B))
-    static let sageText = adaptive(light: hex(0x4A6B45), dark: hex(0x94B68D))
-    static let herb = adaptive(light: hex(0x708C69), dark: hex(0x708C69))
-    static let highlight = adaptive(light: hex(0xB0D3CE), dark: hex(0x224A52))
-    static let warningText = adaptive(light: hex(0x9A5A1E), dark: hex(0xF4A25B))
-    static let warningDot = adaptive(light: hex(0xF4A25B), dark: hex(0xF4A25B))
-    static let blocked = adaptive(light: hex(0xB83228), dark: hex(0xE86A60))
+    public static let primaryInk = adaptive(light: hex(0x013D5A), dark: hex(0xFCF3E3))
+    public static let mutedInk = adaptive(light: hex(0x4E6470), dark: hex(0x9CB1BC))
+    public static let protected = adaptive(light: hex(0x2E6830), dark: hex(0x68B26B))
+    public static let sageText = adaptive(light: hex(0x4A6B45), dark: hex(0x94B68D))
+    public static let herb = adaptive(light: hex(0x708C69), dark: hex(0x708C69))
+    public static let highlight = adaptive(light: hex(0xB0D3CE), dark: hex(0x224A52))
+    public static let warningText = adaptive(light: hex(0x9A5A1E), dark: hex(0xF4A25B))
+    public static let warningDot = adaptive(light: hex(0xF4A25B), dark: hex(0xF4A25B))
+    public static let blocked = adaptive(light: hex(0xB83228), dark: hex(0xE86A60))
 
-    static let marigoldNS = hex(0xF4A25B)
-    static let crimsonNS = hex(0xB83228)
-    static let crimsonDarkNS = hex(0xE86A60)
+    public static let marigoldNS = hex(0xF4A25B)
+    public static let crimsonNS = hex(0xB83228)
+    public static let crimsonDarkNS = hex(0xE86A60)
 }
 
-enum MenuBarVisualState: Equatable, Sendable {
+public enum MenuBarVisualState: Equatable, Sendable {
     case protected
     case paused(minutesLeft: Int)
     case stopped
     case attention
     case unreadBlock(count: Int)
 
-    var accessibilityDescription: String {
+    public var accessibilityDescription: String {
         switch self {
         case .protected:
             return "Hedgerow: Protected"
@@ -69,8 +69,8 @@ enum MenuBarVisualState: Equatable, Sendable {
 }
 
 @MainActor
-enum MenuBarGateIcon {
-    static func image(for state: MenuBarVisualState) -> NSImage {
+public enum MenuBarGateIcon {
+    public static func image(for state: MenuBarVisualState) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let usesBadge: Bool
         switch state {
@@ -123,7 +123,7 @@ enum MenuBarGateIcon {
         return image
     }
 
-    static func markView(size: CGFloat = 20) -> some View {
+    public static func markView(size: CGFloat = 20) -> some View {
         ZStack(alignment: .bottomLeading) {
             RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
                 .fill(BrandTheme.primaryInk)

@@ -1,4 +1,5 @@
 import AppKit
+import HedgerowCore
 import SwiftUI
 
 struct SettingsView: View {

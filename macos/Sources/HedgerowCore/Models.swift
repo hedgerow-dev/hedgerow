@@ -2,20 +2,20 @@ import Foundation
 
 // MARK: - Loopback /healthz
 
-struct HealthzResponse: Codable, Sendable, Equatable {
-    let status: String
-    let cacheCleanEntries: Int
-    let haywardAvailable: Bool
-    let cleanCacheHits: Int
-    let diskCacheHits: Int
-    let cleanScans: Int
-    let blockedFlagged: Int
-    let blockedNotVerified: Int
-    let blockedOsv: Int
-    let blockedSizeCap: Int
-    let blockedDisallowedUrl: Int
-    let blockedUpstreamError: Int
-    let filteredMinAge: Int
+public struct HealthzResponse: Codable, Sendable, Equatable {
+    public let status: String
+    public let cacheCleanEntries: Int
+    public let haywardAvailable: Bool
+    public let cleanCacheHits: Int
+    public let diskCacheHits: Int
+    public let cleanScans: Int
+    public let blockedFlagged: Int
+    public let blockedNotVerified: Int
+    public let blockedOsv: Int
+    public let blockedSizeCap: Int
+    public let blockedDisallowedUrl: Int
+    public let blockedUpstreamError: Int
+    public let filteredMinAge: Int
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -33,7 +33,7 @@ struct HealthzResponse: Codable, Sendable, Equatable {
         case filteredMinAge = "filtered_min_age"
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
         cacheCleanEntries = try c.decodeIfPresent(Int.self, forKey: .cacheCleanEntries) ?? 0
@@ -50,15 +50,15 @@ struct HealthzResponse: Codable, Sendable, Equatable {
         filteredMinAge = try c.decodeIfPresent(Int.self, forKey: .filteredMinAge) ?? 0
     }
 
-    var totalCached: Int {
+    public var totalCached: Int {
         cleanCacheHits
     }
 
-    var totalBlocked: Int {
+    public var totalBlocked: Int {
         blockedFlagged + blockedNotVerified + blockedOsv + blockedSizeCap + blockedDisallowedUrl + blockedUpstreamError
     }
 
-    var totalScanned: Int {
+    public var totalScanned: Int {
         cleanScans + totalBlocked
     }
 }
@@ -75,11 +75,11 @@ struct EventsResponse: Codable, Sendable, Equatable {
     }
 }
 
-struct EventRule: Codable, Sendable, Equatable, Hashable {
-    let ruleId: String
-    let severity: String
-    let member: String?
-    let message: String?
+public struct EventRule: Codable, Sendable, Equatable, Hashable {
+    public let ruleId: String
+    public let severity: String
+    public let member: String?
+    public let message: String?
 
     enum CodingKeys: String, CodingKey {
         case ruleId = "rule_id"
@@ -89,18 +89,18 @@ struct EventRule: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-struct ProxyEvent: Codable, Sendable, Equatable, Identifiable {
-    let seq: Int
-    let ts: String
-    let ecosystem: String
-    let artifact: String
-    let sha256: String
-    let verdict: String
-    let rules: [EventRule]
+public struct ProxyEvent: Codable, Sendable, Equatable, Identifiable {
+    public let seq: Int
+    public let ts: String
+    public let ecosystem: String
+    public let artifact: String
+    public let sha256: String
+    public let verdict: String
+    public let rules: [EventRule]
 
-    var id: String { "event-\(seq)" }
+    public var id: String { "event-\(seq)" }
 
-    init(
+    public init(
         seq: Int,
         ts: String,
         ecosystem: String,
@@ -118,7 +118,7 @@ struct ProxyEvent: Codable, Sendable, Equatable, Identifiable {
         self.rules = rules
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         seq = try c.decode(Int.self, forKey: .seq)
         ts = try c.decodeIfPresent(String.self, forKey: .ts) ?? ""
@@ -132,17 +132,17 @@ struct ProxyEvent: Codable, Sendable, Equatable, Identifiable {
 
 // MARK: - hedgerow status --json
 
-struct HedgerowStatus: Codable, Sendable, Equatable {
-    let version: String
-    let buckthorn: String
-    let hayward: String
-    let haywardAvailable: Bool
-    let configSource: String?
-    let daemon: DaemonStatus
-    let osv: OsvStatus
-    let bypassEnv: [String]
-    let proxyEnvActive: Bool
-    let recentBlocks: Int
+public struct HedgerowStatus: Codable, Sendable, Equatable {
+    public let version: String
+    public let buckthorn: String
+    public let hayward: String
+    public let haywardAvailable: Bool
+    public let configSource: String?
+    public let daemon: DaemonStatus
+    public let osv: OsvStatus
+    public let bypassEnv: [String]
+    public let proxyEnvActive: Bool
+    public let recentBlocks: Int
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -158,15 +158,15 @@ struct HedgerowStatus: Codable, Sendable, Equatable {
     }
 }
 
-struct DaemonStatus: Codable, Sendable, Equatable {
-    let running: Bool
-    let pid: Int?
-    let url: String?
-    let startedAt: String?
-    let paused: Bool
-    let pausedUntil: String?
-    let pauseRemainingSeconds: Int?
-    let health: HealthzResponse?
+public struct DaemonStatus: Codable, Sendable, Equatable {
+    public let running: Bool
+    public let pid: Int?
+    public let url: String?
+    public let startedAt: String?
+    public let paused: Bool
+    public let pausedUntil: String?
+    public let pauseRemainingSeconds: Int?
+    public let health: HealthzResponse?
 
     enum CodingKeys: String, CodingKey {
         case running
@@ -199,7 +199,7 @@ struct DaemonStatus: Codable, Sendable, Equatable {
         self.health = health
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         pid = try c.decodeIfPresent(Int.self, forKey: .pid)
@@ -212,12 +212,12 @@ struct DaemonStatus: Codable, Sendable, Equatable {
     }
 }
 
-struct OsvStatus: Codable, Sendable, Equatable {
-    let ok: Bool
-    let status: String
-    let lines: [String]
+public struct OsvStatus: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let status: String
+    public let lines: [String]
 
-    var ageSummary: String? {
+    public var ageSummary: String? {
         for line in lines {
             if line.hasPrefix("created:"), let open = line.firstIndex(of: "("), let close = line.lastIndex(of: ")"), open < close {
                 let inner = line[line.index(after: open)..<close]
@@ -227,7 +227,7 @@ struct OsvStatus: Codable, Sendable, Equatable {
         return nil
     }
 
-    var advisoryCounts: [String] {
+    public var advisoryCounts: [String] {
         lines.compactMap { line in
             guard line.contains("MAL advisories") else { return nil }
             let parts = line.split(separator: " ", maxSplits: 3)
@@ -255,19 +255,19 @@ struct OsvStatus: Codable, Sendable, Equatable {
 
 // MARK: - hedgerow doctor --json
 
-struct DoctorReport: Codable, Sendable, Equatable {
-    let ok: Bool
-    let checks: [DoctorCheck]
+public struct DoctorReport: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let checks: [DoctorCheck]
 }
 
-struct DoctorCheck: Codable, Sendable, Equatable, Identifiable {
-    let name: String
-    let status: String
-    let detail: String
+public struct DoctorCheck: Codable, Sendable, Equatable, Identifiable {
+    public let name: String
+    public let status: String
+    public let detail: String
 
-    var id: String { name }
+    public var id: String { name }
 
-    var displayName: String {
+    public var displayName: String {
         switch name {
         case "versions": return "Engine versions"
         case "config": return "Configuration"
@@ -283,12 +283,12 @@ struct DoctorCheck: Codable, Sendable, Equatable, Identifiable {
 
 // MARK: - hedgerow log --json
 
-struct LogBlock: Codable, Sendable, Equatable, Hashable {
-    let ecosystem: String
-    let artifact: String
-    let sha256: String
-    let verdict: String
-    let ruleIds: [String]
+public struct LogBlock: Codable, Sendable, Equatable, Hashable {
+    public let ecosystem: String
+    public let artifact: String
+    public let sha256: String
+    public let verdict: String
+    public let ruleIds: [String]
 
     enum CodingKeys: String, CodingKey {
         case ecosystem
@@ -298,7 +298,7 @@ struct LogBlock: Codable, Sendable, Equatable, Hashable {
         case ruleIds = "rule_ids"
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ecosystem = try c.decodeIfPresent(String.self, forKey: .ecosystem) ?? "file"
         artifact = try c.decodeIfPresent(String.self, forKey: .artifact) ?? "unknown"
@@ -308,17 +308,17 @@ struct LogBlock: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-struct AuditLogEntry: Codable, Sendable, Equatable, Identifiable {
-    let ts: String
-    let event: String
-    let cmd: String
-    let exitCode: Int
-    let proxyEnabled: Bool
-    let guardEnabled: Bool
-    let counts: [String: Int]
-    let blocks: [LogBlock]?
+public struct AuditLogEntry: Codable, Sendable, Equatable, Identifiable {
+    public let ts: String
+    public let event: String
+    public let cmd: String
+    public let exitCode: Int
+    public let proxyEnabled: Bool
+    public let guardEnabled: Bool
+    public let counts: [String: Int]
+    public let blocks: [LogBlock]?
 
-    var id: String { "\(ts)-\(event)-\(cmd)-\(exitCode)" }
+    public var id: String { "\(ts)-\(event)-\(cmd)-\(exitCode)" }
 
     enum CodingKeys: String, CodingKey {
         case ts
@@ -331,7 +331,7 @@ struct AuditLogEntry: Codable, Sendable, Equatable, Identifiable {
         case blocks
     }
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ts = try c.decodeIfPresent(String.self, forKey: .ts) ?? ""
         event = try c.decodeIfPresent(String.self, forKey: .event) ?? "run"
@@ -362,21 +362,21 @@ struct ShellStatusResponse: Codable, Sendable, Equatable {
     let targets: [ShellTarget]
 }
 
-struct ShellTarget: Codable, Sendable, Equatable, Identifiable {
-    let id: String
-    let name: String
-    let kind: String
-    let installed: Bool
-    let status: String
-    let path: String
-    let detail: String
+public struct ShellTarget: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: String
+    public let installed: Bool
+    public let status: String
+    public let path: String
+    public let detail: String
 }
 
 // MARK: - hedgerow allow list --json
 
-struct AllowListResponse: Codable, Sendable, Equatable {
-    let allow: [AllowEntry]
-    let acknowledgeUnverified: [AckEntry]
+public struct AllowListResponse: Codable, Sendable, Equatable {
+    public let allow: [AllowEntry]
+    public let acknowledgeUnverified: [AckEntry]
 
     enum CodingKeys: String, CodingKey {
         case allow
@@ -384,44 +384,44 @@ struct AllowListResponse: Codable, Sendable, Equatable {
     }
 }
 
-struct AllowEntry: Codable, Sendable, Equatable, Identifiable {
-    let rule: String
-    let package: String
-    let reason: String
-    let version: String?
-    let ecosystem: String?
-    let file: String?
+public struct AllowEntry: Codable, Sendable, Equatable, Identifiable {
+    public let rule: String
+    public let package: String
+    public let reason: String
+    public let version: String?
+    public let ecosystem: String?
+    public let file: String?
 
-    var id: String { "allow:\(rule):\(package):\(version ?? "*"):\(file ?? "")" }
+    public var id: String { "allow:\(rule):\(package):\(version ?? "*"):\(file ?? "")" }
 }
 
-struct AckEntry: Codable, Sendable, Equatable, Identifiable {
-    let rule: String
-    let package: String
-    let version: String
-    let sha256: String
-    let reason: String
+public struct AckEntry: Codable, Sendable, Equatable, Identifiable {
+    public let rule: String
+    public let package: String
+    public let version: String
+    public let sha256: String
+    public let reason: String
 
-    var id: String { "ack:\(rule):\(package):\(version):\(sha256)" }
+    public var id: String { "ack:\(rule):\(package):\(version):\(sha256)" }
 }
 
 // MARK: - hedgerow cache status --json
 
-struct CacheStatus: Codable, Sendable, Equatable {
-    let enabled: Bool
-    let path: String?
-    let exists: Bool
-    let files: Int
-    let bytes: Int64
+public struct CacheStatus: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let path: String?
+    public let exists: Bool
+    public let files: Int
+    public let bytes: Int64
 }
 
 // MARK: - hedgerow config show --json
 
-struct HedgerowConfig: Codable, Sendable, Equatable {
-    let source: String?
-    let proxy: ProxyConfig
-    let guardConfig: GuardConfig
-    let audit: AuditConfig
+public struct HedgerowConfig: Codable, Sendable, Equatable {
+    public let source: String?
+    public let proxy: ProxyConfig
+    public let guardConfig: GuardConfig
+    public let audit: AuditConfig
 
     enum CodingKeys: String, CodingKey {
         case source
@@ -431,21 +431,21 @@ struct HedgerowConfig: Codable, Sendable, Equatable {
     }
 }
 
-struct ProxyConfig: Codable, Sendable, Equatable {
-    let enabled: Bool
-    let host: String
-    let port: Int
-    let allowNonLoopback: Bool
-    let minAge: String
-    let maxBytes: String
-    let cacheEnabled: Bool
-    let cacheDir: String?
-    let cacheMaxBytes: String
-    let osv: String?
-    let allowlist: String?
-    let pypiUpstream: String
-    let npmUpstream: String
-    let hfUpstream: String
+public struct ProxyConfig: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let host: String
+    public let port: Int
+    public let allowNonLoopback: Bool
+    public let minAge: String
+    public let maxBytes: String
+    public let cacheEnabled: Bool
+    public let cacheDir: String?
+    public let cacheMaxBytes: String
+    public let osv: String?
+    public let allowlist: String?
+    public let pypiUpstream: String
+    public let npmUpstream: String
+    public let hfUpstream: String
 
     enum CodingKeys: String, CodingKey {
         case enabled
@@ -465,13 +465,13 @@ struct ProxyConfig: Codable, Sendable, Equatable {
     }
 }
 
-struct GuardConfig: Codable, Sendable, Equatable {
-    let enabled: Bool
-    let mode: String
-    let failOn: String
-    let strict: Bool
-    let vetRemoteCode: Bool
-    let remoteCode: [String]
+public struct GuardConfig: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let mode: String
+    public let failOn: String
+    public let strict: Bool
+    public let vetRemoteCode: Bool
+    public let remoteCode: [String]
 
     enum CodingKeys: String, CodingKey {
         case enabled
@@ -483,14 +483,14 @@ struct GuardConfig: Codable, Sendable, Equatable {
     }
 }
 
-struct AuditConfig: Codable, Sendable, Equatable {
-    let enabled: Bool
-    let path: String?
+public struct AuditConfig: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let path: String?
 }
 
 // MARK: - Unified Activity Feed
 
-enum VerdictKind: String, Sendable, Equatable {
+public enum VerdictKind: String, Sendable, Equatable {
     case clean
     case cached
     case flagged
@@ -515,7 +515,7 @@ enum VerdictKind: String, Sendable, Equatable {
         }
     }
 
-    var isBlocked: Bool {
+    public var isBlocked: Bool {
         switch self {
         case .flagged, .notVerified, .osv, .sizeCap, .disallowedUrl, .upstreamError:
             return true
@@ -524,11 +524,11 @@ enum VerdictKind: String, Sendable, Equatable {
         }
     }
 
-    var isCached: Bool {
+    public var isCached: Bool {
         self == .cached
     }
 
-    var glyph: String {
+    public var glyph: String {
         switch self {
         case .clean: return "+"
         case .cached: return "="
@@ -538,7 +538,7 @@ enum VerdictKind: String, Sendable, Equatable {
         }
     }
 
-    var badgeText: String {
+    public var badgeText: String {
         switch self {
         case .clean: return "CLEAN"
         case .cached: return "CACHED"
@@ -553,26 +553,26 @@ enum VerdictKind: String, Sendable, Equatable {
     }
 }
 
-enum ActivityFilter: String, CaseIterable, Sendable {
+public enum ActivityFilter: String, CaseIterable, Sendable {
     case all
     case scanned
     case cached
     case blocked
 }
 
-struct ActivityItem: Identifiable, Sendable, Equatable {
-    let id: String
-    let ts: String
-    let date: Date?
-    let ecosystem: String
-    let artifact: String
-    let sha256: String
-    let verdict: VerdictKind
-    let rules: [EventRule]
-    let fromLiveDaemon: Bool
-    let commandSummary: String?
+public struct ActivityItem: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let ts: String
+    public let date: Date?
+    public let ecosystem: String
+    public let artifact: String
+    public let sha256: String
+    public let verdict: VerdictKind
+    public let rules: [EventRule]
+    public let fromLiveDaemon: Bool
+    public let commandSummary: String?
 
-    var ecosystemLabel: String {
+    public var ecosystemLabel: String {
         switch ecosystem.lowercased() {
         case "pypi": return "PyPI"
         case "npm": return "npm"
@@ -583,7 +583,7 @@ struct ActivityItem: Identifiable, Sendable, Equatable {
         }
     }
 
-    var inferredPackageName: String {
+    public var inferredPackageName: String {
         let base = URL(fileURLWithPath: artifact).lastPathComponent
         if base.hasSuffix(".whl") {
             let trimmed = String(base.dropLast(4))
@@ -600,7 +600,7 @@ struct ActivityItem: Identifiable, Sendable, Equatable {
         return base
     }
 
-    var inferredVersion: String? {
+    public var inferredVersion: String? {
         let base = URL(fileURLWithPath: artifact).lastPathComponent
         if base.hasSuffix(".whl") {
             let trimmed = String(base.dropLast(4))
@@ -617,18 +617,18 @@ struct ActivityItem: Identifiable, Sendable, Equatable {
         return nil
     }
 
-    var shortSha256: String {
+    public var shortSha256: String {
         sha256.isEmpty ? "" : String(sha256.prefix(12))
     }
 
-    var isCoverageGap: Bool {
+    public var isCoverageGap: Bool {
         verdict == .notVerified
     }
 }
 
 // MARK: - Drag-and-Drop Scan Verdict
 
-enum DropTargetKind: String, Sendable {
+public enum DropTargetKind: String, Sendable {
     case model
     case package
     case folder
@@ -652,29 +652,29 @@ enum DropTargetKind: String, Sendable {
     }
 }
 
-struct ScanFinding: Identifiable, Sendable, Equatable {
-    let id: String
-    let ruleId: String
-    let severity: String
-    let member: String?
-    let message: String
+public struct ScanFinding: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let ruleId: String
+    public let severity: String
+    public let member: String?
+    public let message: String
 }
 
-struct ScanVerdict: Identifiable, Sendable, Equatable {
-    let id = UUID()
-    let url: URL
-    let kind: DropTargetKind
-    let verdict: VerdictKind
-    let summary: String
-    let findings: [ScanFinding]
-    let rawJSON: String
-    let sarifEligible: Bool
+public struct ScanVerdict: Identifiable, Sendable, Equatable {
+    public let id = UUID()
+    public let url: URL
+    public let kind: DropTargetKind
+    public let verdict: VerdictKind
+    public let summary: String
+    public let findings: [ScanFinding]
+    public let rawJSON: String
+    public let sarifEligible: Bool
 }
 
 // MARK: - Plain-English Rule Translator
 
-enum HumanRuleTranslator {
-    static func explain(rule: EventRule, fallbackVerdict: VerdictKind) -> String {
+public enum HumanRuleTranslator {
+    public static func explain(rule: EventRule, fallbackVerdict: VerdictKind) -> String {
         let id = rule.ruleId.uppercased()
         let memberClause: String
         if let member = rule.member, !member.isEmpty {
@@ -733,7 +733,7 @@ enum HumanRuleTranslator {
         }
     }
 
-    static func explain(verdict: VerdictKind, rules: [EventRule]) -> String {
+    public static func explain(verdict: VerdictKind, rules: [EventRule]) -> String {
         if let first = rules.first {
             return explain(rule: first, fallbackVerdict: verdict)
         }
@@ -765,8 +765,8 @@ enum HumanRuleTranslator {
 
 // MARK: - Timestamp Helpers
 
-enum TimestampHelper {
-    static func parse(_ iso: String) -> Date? {
+public enum TimestampHelper {
+    public static func parse(_ iso: String) -> Date? {
         guard !iso.isEmpty else { return nil }
         let frac = ISO8601DateFormatter()
         frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -777,7 +777,7 @@ enum TimestampHelper {
         return plain.date(from: iso)
     }
 
-    static func relativeString(from date: Date?, now: Date = Date()) -> String {
+    public static func relativeString(from date: Date?, now: Date = Date()) -> String {
         guard let date else { return "just now" }
         let seconds = max(0, Int(now.timeIntervalSince(date)))
         if seconds < 10 { return "now" }
@@ -790,7 +790,7 @@ enum TimestampHelper {
         return "\(days)d ago"
     }
 
-    static func byteCountString(_ bytes: Int64) -> String {
+    public static func byteCountString(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
@@ -856,6 +856,8 @@ enum ScanReportParser {
                     let lower = vStr.lowercased()
                     if lower.contains("coverage") || lower == "not_verified" || lower == "unverified" {
                         hasCoverageGap = true
+                        verdict = worseVerdict(verdict, .notVerified)
+                        sawSpecificPackageVerdict = true
                     } else {
                         let mapped = VerdictKind(raw: vStr)
                         verdict = worseVerdict(verdict, mapped)
@@ -883,9 +885,10 @@ enum ScanReportParser {
             hasCoverageGap = true
         }
 
-        if !findings.isEmpty && !verdict.isBlocked {
+        let hasNonSkipFindings = findings.contains { !$0.ruleId.uppercased().contains("-SKIP-") }
+        if hasNonSkipFindings && (!verdict.isBlocked || verdict == .notVerified) {
             verdict = .flagged
-        } else if hasCoverageGap && verdict == .clean {
+        } else if (hasCoverageGap || !findings.isEmpty) && verdict == .clean {
             verdict = .notVerified
         }
 

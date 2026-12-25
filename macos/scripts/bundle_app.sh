@@ -12,9 +12,9 @@ INSTALL_DIR="${HOME}/Applications"
 INSTALL_APP="${INSTALL_DIR}/Hedgerow.app"
 
 cd "${MACOS_DIR}"
-swift build -c release
+swift build -c release --product HedgerowApp
 
-BIN_PATH="$(swift build -c release --show-bin-path)/HedgerowApp"
+BIN_PATH="$(swift build -c release --product HedgerowApp --show-bin-path)/HedgerowApp"
 if [[ ! -x "${BIN_PATH}" ]]; then
     echo "error: built binary not found at ${BIN_PATH}" >&2
     exit 1

@@ -6,99 +6,101 @@ import UserNotifications
 
 @MainActor
 @Observable
-final class UIState {
-    var isDropTargeted: Bool = false
+public final class UIState {
+    public var isDropTargeted: Bool = false
 
     // Allowlist sheet
-    var allowScopeIsVersionOnly: Bool = true
-    var allowReason: String = ""
-    var allowIsSaving: Bool = false
+    public var allowScopeIsVersionOnly: Bool = true
+    public var allowReason: String = ""
+    public var allowIsSaving: Bool = false
 
     // Onboarding wizard
-    var onboardingStep: Int = 1
-    var onboardingStartDaemon: Bool = true
-    var onboardingLaunchAtLogin: Bool = true
-    var onboardingRefreshOSV: Bool = true
-    var onboardingSelectedTargets: Set<String> = []
-    var onboardingExpandedPreviewId: String?
-    var onboardingIsApplying: Bool = false
+    public var onboardingStep: Int = 1
+    public var onboardingStartDaemon: Bool = true
+    public var onboardingLaunchAtLogin: Bool = true
+    public var onboardingRefreshOSV: Bool = true
+    public var onboardingSelectedTargets: Set<String> = []
+    public var onboardingExpandedPreviewId: String?
+    public var onboardingIsApplying: Bool = false
 
     // Settings window
-    var settingsNewRepoID: String = ""
-    var settingsExpandedPreviewId: String?
-    var settingsSubtab: Int = 0
-    var settingsSearchText: String = ""
-    var settingsBlockedOnly: Bool = false
+    public var settingsNewRepoID: String = ""
+    public var settingsExpandedPreviewId: String?
+    public var settingsSubtab: Int = 0
+    public var settingsSearchText: String = ""
+    public var settingsBlockedOnly: Bool = false
+
+    public init() {}
 }
 
 @MainActor
 @Observable
-final class AppState {
-    static var isRunningInAppBundle: Bool {
+public final class AppState {
+    public static var isRunningInAppBundle: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
     }
 
-    let cli = HedgerowCLI()
-    var ui = UIState()
+    public let cli = HedgerowCLI()
+    public var ui = UIState()
 
     // Engine & status
-    var engineFound: Bool = HedgerowCLI.findHedgerowBinary() != nil
-    var uvAvailable: Bool = HedgerowCLI.findUvBinary() != nil
-    var status: HedgerowStatus?
-    var health: HealthzResponse?
-    var doctorReport: DoctorReport?
-    var config: HedgerowConfig?
-    var cacheStatus: CacheStatus?
-    var allowList: AllowListResponse = AllowListResponse(allow: [], acknowledgeUnverified: [])
-    var shellTargets: [ShellTarget] = []
-    var shellDiffPreviews: [String: String] = [:]
-    var ideExtensionReports: [ScanVerdict] = []
+    public var engineFound: Bool = HedgerowCLI.findHedgerowBinary() != nil
+    public var uvAvailable: Bool = HedgerowCLI.findUvBinary() != nil
+    public var status: HedgerowStatus?
+    public var health: HealthzResponse?
+    public var doctorReport: DoctorReport?
+    public var config: HedgerowConfig?
+    public var cacheStatus: CacheStatus?
+    public var allowList: AllowListResponse = AllowListResponse(allow: [], acknowledgeUnverified: [])
+    public var shellTargets: [ShellTarget] = []
+    public var shellDiffPreviews: [String: String] = [:]
+    public var ideExtensionReports: [ScanVerdict] = []
 
     // Activity & live events
-    var liveEvents: [ProxyEvent] = []
-    var auditEntries: [AuditLogEntry] = []
-    var lastEventSeq: Int = 0
-    var hasCompletedInitialEventPoll: Bool = false
-    var activityFilter: ActivityFilter = .all
-    var clearedBeforeDate: Date?
+    public var liveEvents: [ProxyEvent] = []
+    public var auditEntries: [AuditLogEntry] = []
+    public var lastEventSeq: Int = 0
+    public var hasCompletedInitialEventPoll: Bool = false
+    public var activityFilter: ActivityFilter = .all
+    public var clearedBeforeDate: Date?
 
     // UI navigation & popups
-    var isPopoverVisible: Bool = false
-    var isBusy: Bool = false
-    var isRefreshingOSV: Bool = false
-    var isScanningDrop: Bool = false
-    var isInstallingEngine: Bool = false
-    var isRunningDoctor: Bool = false
-    var isScanningIDE: Bool = false
-    var lastError: String?
-    var toastMessage: String?
-    var selectedBlockItem: ActivityItem?
-    var allowlistTargetItem: ActivityItem?
-    var activeScanVerdict: ScanVerdict?
-    var auditReportVerdict: ScanVerdict?
-    var unreadBlockCount: Int = 0
-    var showQuitPrompt: Bool = false
-    var showBypassDetails: Bool = false
+    public var isPopoverVisible: Bool = false
+    public var isBusy: Bool = false
+    public var isRefreshingOSV: Bool = false
+    public var isScanningDrop: Bool = false
+    public var isInstallingEngine: Bool = false
+    public var isRunningDoctor: Bool = false
+    public var isScanningIDE: Bool = false
+    public var lastError: String?
+    public var toastMessage: String?
+    public var selectedBlockItem: ActivityItem?
+    public var allowlistTargetItem: ActivityItem?
+    public var activeScanVerdict: ScanVerdict?
+    public var auditReportVerdict: ScanVerdict?
+    public var unreadBlockCount: Int = 0
+    public var showQuitPrompt: Bool = false
+    public var showBypassDetails: Bool = false
 
     // Preferences (persisted in UserDefaults)
-    var hasCompletedOnboarding: Bool {
+    public var hasCompletedOnboarding: Bool {
         didSet { UserDefaults.standard.set(hasCompletedOnboarding, forKey: Keys.hasCompletedOnboarding) }
     }
-    var keepDaemonOnQuit: Bool {
+    public var keepDaemonOnQuit: Bool {
         didSet { UserDefaults.standard.set(keepDaemonOnQuit, forKey: Keys.keepDaemonOnQuit) }
     }
-    var askBeforeQuit: Bool {
+    public var askBeforeQuit: Bool {
         didSet { UserDefaults.standard.set(askBeforeQuit, forKey: Keys.askBeforeQuit) }
     }
-    var osvAutoRefreshCadence: String {
+    public var osvAutoRefreshCadence: String {
         didSet { UserDefaults.standard.set(osvAutoRefreshCadence, forKey: Keys.osvCadence) }
     }
-    var launchAtLoginEnabled: Bool = false
+    public var launchAtLoginEnabled: Bool = false
 
     // Window opening closures set by root SwiftUI views
-    var openOnboardingHandler: (() -> Void)?
-    var openAuditReportHandler: (() -> Void)?
-    var openSettingsHandler: (() -> Void)?
+    public var openOnboardingHandler: (() -> Void)?
+    public var openAuditReportHandler: (() -> Void)?
+    public var openSettingsHandler: (() -> Void)?
 
     // Polling tasks & ordering
     private var pollTask: Task<Void, Never>?
@@ -108,7 +110,7 @@ final class AppState {
     private var statusRequestSeq: Int = 0
     private var lastAppliedStatusSeq: Int = 0
     private var lastFullStatusPollAt: Date = .distantPast
-    var nowTick: Date = Date()
+    public var nowTick: Date = Date()
 
     private enum Keys {
         static let hasCompletedOnboarding = "dev.hedgerow.hasCompletedOnboarding"
@@ -117,7 +119,7 @@ final class AppState {
         static let osvCadence = "dev.hedgerow.osvCadence"
     }
 
-    init() {
+    public init() {
         let defaults = UserDefaults.standard
         defaults.register(defaults: [
             Keys.hasCompletedOnboarding: false,
@@ -137,11 +139,11 @@ final class AppState {
 
     // MARK: - Derived State
 
-    var isDaemonRunning: Bool {
+    public var isDaemonRunning: Bool {
         status?.daemon.running ?? false
     }
 
-    var isPaused: Bool {
+    public var isPaused: Bool {
         if let until = effectivePausedUntil, until > nowTick {
             return true
         }
@@ -162,7 +164,7 @@ final class AppState {
         return max(0, status?.daemon.pauseRemainingSeconds ?? 0)
     }
 
-    var pauseCountdownShort: String {
+    public var pauseCountdownShort: String {
         let secs = pauseRemainingSeconds
         if secs <= 0 { return "0m" }
         let hours = secs / 3600
@@ -180,7 +182,7 @@ final class AppState {
         max(1, (pauseRemainingSeconds + 59) / 60)
     }
 
-    var attentionItems: [(title: String, actionLabel: String, kind: AttentionKind)] {
+    public var attentionItems: [(title: String, actionLabel: String, kind: AttentionKind)] {
         var items: [(String, String, AttentionKind)] = []
         if let err = lastError, !err.isEmpty {
             items.append((err, "View Logs", .daemonError))
@@ -207,13 +209,13 @@ final class AppState {
         return items
     }
 
-    enum AttentionKind {
+    public enum AttentionKind {
         case staleOSV
         case bypassEnv
         case daemonError
     }
 
-    var menuBarVisualState: MenuBarVisualState {
+    public var menuBarVisualState: MenuBarVisualState {
         if unreadBlockCount > 0 {
             return .unreadBlock(count: unreadBlockCount)
         }
@@ -229,7 +231,7 @@ final class AppState {
         return .protected
     }
 
-    var statusLabel: String {
+    public var statusLabel: String {
         if !engineFound { return "CLI Missing" }
         if isBusy && !isDaemonRunning { return "Starting..." }
         if !isDaemonRunning { return "Stopped" }
@@ -237,7 +239,7 @@ final class AppState {
         return "Protected"
     }
 
-    var daemonAddressLabel: String {
+    public var daemonAddressLabel: String {
         guard let urlStr = status?.daemon.url, let url = URL(string: urlStr), let host = url.host else {
             let port = config?.proxy.port ?? 8787
             return "127.0.0.1:\(port)"
@@ -246,7 +248,7 @@ final class AppState {
         return "\(host):\(port)"
     }
 
-    var osvShortLabel: String {
+    public var osvShortLabel: String {
         guard let osv = status?.osv else { return "OSV: unknown" }
         if osv.status == "missing" { return "OSV: missing" }
         if let age = osv.ageSummary {
@@ -255,7 +257,7 @@ final class AppState {
         return "OSV: \(osv.status)"
     }
 
-    var mergedActivity: [ActivityItem] {
+    public var mergedActivity: [ActivityItem] {
         var result: [ActivityItem] = []
         var liveKeys = Set<String>()
 
@@ -348,7 +350,7 @@ final class AppState {
         return result
     }
 
-    var filteredActivity: [ActivityItem] {
+    public var filteredActivity: [ActivityItem] {
         switch activityFilter {
         case .all:
             return mergedActivity
@@ -363,7 +365,7 @@ final class AppState {
 
     // MARK: - Lifecycle & Polling
 
-    func start() {
+    public func start() {
         engineFound = HedgerowCLI.findHedgerowBinary() != nil
         uvAvailable = HedgerowCLI.findUvBinary() != nil
 
@@ -389,7 +391,7 @@ final class AppState {
         countdownTask = nil
     }
 
-    func onPopoverOpened() {
+    public func onPopoverOpened() {
         isPopoverVisible = true
         unreadBlockCount = 0
         Task {
@@ -397,7 +399,7 @@ final class AppState {
         }
     }
 
-    func onPopoverClosed() {
+    public func onPopoverClosed() {
         isPopoverVisible = false
     }
 
@@ -455,7 +457,7 @@ final class AppState {
         }
     }
 
-    func refreshAll() async {
+    public func refreshAll() async {
         engineFound = HedgerowCLI.findHedgerowBinary() != nil
         uvAvailable = HedgerowCLI.findUvBinary() != nil
         guard engineFound else { return }
@@ -559,7 +561,7 @@ final class AppState {
 
     // MARK: - Controls
 
-    func toggleDaemon() async {
+    public func toggleDaemon() async {
         guard engineFound, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -581,12 +583,12 @@ final class AppState {
         }
     }
 
-    func startDaemonIfStopped() async {
+    public func startDaemonIfStopped() async {
         guard engineFound, !isDaemonRunning else { return }
         await toggleDaemon()
     }
 
-    func pause(duration: String, label: String) async {
+    public func pause(duration: String, label: String) async {
         guard engineFound, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -600,7 +602,7 @@ final class AppState {
         }
     }
 
-    func resumeProtection() async {
+    public func resumeProtection() async {
         guard engineFound, !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -615,7 +617,7 @@ final class AppState {
         }
     }
 
-    func refreshOSV() async {
+    public func refreshOSV() async {
         guard engineFound, !isRefreshingOSV else { return }
         isRefreshingOSV = true
         defer { isRefreshingOSV = false }
@@ -629,7 +631,7 @@ final class AppState {
         }
     }
 
-    func runDoctor() async {
+    public func runDoctor() async {
         guard engineFound, !isRunningDoctor else { return }
         isRunningDoctor = true
         defer { isRunningDoctor = false }
@@ -641,7 +643,7 @@ final class AppState {
         }
     }
 
-    func installEngineWithUv() async {
+    public func installEngineWithUv() async {
         guard !isInstallingEngine else { return }
         isInstallingEngine = true
         defer { isInstallingEngine = false }
@@ -656,7 +658,7 @@ final class AppState {
         }
     }
 
-    func clearActivityFeed() {
+    public func clearActivityFeed() {
         clearedBeforeDate = Date()
         selectedBlockItem = nil
         showToast("Feed cleared")
@@ -664,7 +666,7 @@ final class AppState {
 
     // MARK: - Shells & Agents
 
-    func previewShellDiff(targetId: String) async {
+    public func previewShellDiff(targetId: String) async {
         do {
             let diff = try await cli.shellInstall(targetId: targetId, uninstall: false, dryRun: true)
             shellDiffPreviews[targetId] = diff.isEmpty ? "Already up to date." : diff
@@ -673,7 +675,7 @@ final class AppState {
         }
     }
 
-    func toggleShellConnection(target: ShellTarget) async {
+    public func toggleShellConnection(target: ShellTarget) async {
         let shouldDisconnect = (target.status == "connected")
         do {
             _ = try await cli.shellInstall(targetId: target.id, uninstall: shouldDisconnect, dryRun: false)
@@ -685,7 +687,7 @@ final class AppState {
         }
     }
 
-    func scanIDEExtensions() async {
+    public func scanIDEExtensions() async {
         guard engineFound, !isScanningIDE else { return }
         isScanningIDE = true
         defer { isScanningIDE = false }
@@ -728,7 +730,7 @@ final class AppState {
         }
     }
 
-    func saveAllowlistEntry(
+    public func saveAllowlistEntry(
         item: ActivityItem,
         scopeVersion: String?,
         isHashPinnedAck: Bool,
@@ -779,7 +781,7 @@ final class AppState {
         }
     }
 
-    func revokeAllowEntry(_ entry: AllowEntry) async {
+    public func revokeAllowEntry(_ entry: AllowEntry) async {
         let path = config?.proxy.allowlist
         do {
             try await cli.allowRemove(rule: entry.rule, package: entry.package, version: entry.version, sha256: nil, allowlistPath: path)
@@ -791,7 +793,7 @@ final class AppState {
         }
     }
 
-    func revokeAckEntry(_ entry: AckEntry) async {
+    public func revokeAckEntry(_ entry: AckEntry) async {
         let path = config?.proxy.allowlist
         do {
             try await cli.allowRemove(rule: entry.rule, package: entry.package, version: entry.version, sha256: entry.sha256, allowlistPath: path)
@@ -803,7 +805,7 @@ final class AppState {
         }
     }
 
-    func clearCache() async {
+    public func clearCache() async {
         do {
             try await cli.cacheClear()
             cacheStatus = try await cli.cacheStatus()
@@ -813,7 +815,7 @@ final class AppState {
         }
     }
 
-    func updateConfig(key: String, value: String) async {
+    public func updateConfig(key: String, value: String) async {
         do {
             try await cli.configSet(key: key, value: value)
             config = try await cli.configShow()
@@ -824,7 +826,7 @@ final class AppState {
         }
     }
 
-    func setLaunchAtLogin(_ enabled: Bool) {
+    public func setLaunchAtLogin(_ enabled: Bool) {
         guard Self.isRunningInAppBundle else {
             launchAtLoginEnabled = false
             showToast("Available when running Hedgerow.app")
@@ -845,7 +847,7 @@ final class AppState {
 
     // MARK: - Drag and Drop / Folder Audit
 
-    func handleDroppedURLs(_ urls: [URL]) {
+    public func handleDroppedURLs(_ urls: [URL]) {
         guard let url = urls.first else { return }
         Task {
             await scanDroppedURL(url)
@@ -882,7 +884,7 @@ final class AppState {
         }
     }
 
-    func pickAndAuditFolder() {
+    public func pickAndAuditFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -895,7 +897,7 @@ final class AppState {
         }
     }
 
-    func exportSARIF(for verdict: ScanVerdict) {
+    public func exportSARIF(for verdict: ScanVerdict) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(verdict.url.lastPathComponent)-hedgerow.sarif"
         panel.allowedContentTypes = [.json]
@@ -913,7 +915,7 @@ final class AppState {
 
     // MARK: - Diagnostics & Export
 
-    func sanitizedDiagnosticsText() -> String {
+    public func sanitizedDiagnosticsText() -> String {
         var lines: [String] = []
         lines.append("Hedgerow macOS Diagnostics")
         if let status {
@@ -945,7 +947,7 @@ final class AppState {
         return lines.joined(separator: "\n")
     }
 
-    private static func csvCell(_ value: String) -> String {
+    static func csvCell(_ value: String) -> String {
         var safe = value
         if let first = safe.first, ["=", "+", "-", "@", "\t", "\r"].contains(first) {
             safe = "'" + safe
@@ -954,7 +956,7 @@ final class AppState {
         return "\"\(escaped)\""
     }
 
-    func exportActivity(asCSV: Bool) {
+    public func exportActivity(asCSV: Bool) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = asCSV ? "hedgerow-activity.csv" : "hedgerow-activity.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -997,7 +999,7 @@ final class AppState {
 
     // MARK: - Quit Handling
 
-    func requestQuit() {
+    public func requestQuit() {
         if askBeforeQuit && isDaemonRunning {
             showQuitPrompt = true
         } else {
@@ -1005,7 +1007,7 @@ final class AppState {
         }
     }
 
-    func performQuit(keepDaemon: Bool, remember: Bool = false) {
+    public func performQuit(keepDaemon: Bool, remember: Bool = false) {
         keepDaemonOnQuit = keepDaemon
         if remember {
             askBeforeQuit = false
@@ -1023,7 +1025,7 @@ final class AppState {
 
     // MARK: - Toast
 
-    func showToast(_ message: String) {
+    public func showToast(_ message: String) {
         toastMessage = message
         toastTask?.cancel()
         toastTask = Task { [weak self] in
@@ -1086,7 +1088,7 @@ final class AppState {
         UNUserNotificationCenter.current().add(request)
     }
 
-    func focusBlockEvent(seq: Int) {
+    public func focusBlockEvent(seq: Int) {
         if let item = mergedActivity.first(where: { $0.id == "event-\(seq)" }) {
             selectedBlockItem = item
             unreadBlockCount = 0

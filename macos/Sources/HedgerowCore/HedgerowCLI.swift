@@ -55,7 +55,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
     }
 }
 
-actor HedgerowCLI {
+public actor HedgerowCLI {
     static let maxLoopbackBytes = 65_536
     static let maxProcessOutputBytes = 8 * 1024 * 1024
     static let maxShellProfileBytes = 262_144
@@ -64,8 +64,9 @@ actor HedgerowCLI {
     private let session: URLSession
     private let redirectDelegate: NoRedirectDelegate
     private let decoder: JSONDecoder
+    private let binaryPathProvider: @Sendable () -> URL?
 
-    init() {
+    public init(binaryPathProvider: @escaping @Sendable () -> URL? = { HedgerowCLI.findHedgerowBinary() }) {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -75,11 +76,12 @@ actor HedgerowCLI {
         self.redirectDelegate = delegate
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         self.decoder = JSONDecoder()
+        self.binaryPathProvider = binaryPathProvider
     }
 
     // MARK: - Binary Discovery
 
-    nonisolated static func findHedgerowBinary() -> URL? {
+    public nonisolated static func findHedgerowBinary() -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var candidates: [String] = []
         if let resURL = Bundle.main.resourceURL {
@@ -109,7 +111,7 @@ actor HedgerowCLI {
         return nil
     }
 
-    nonisolated static func logFolderURL() -> URL {
+    public nonisolated static func logFolderURL() -> URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".local/state/hedgerow", isDirectory: true)
     }
@@ -272,7 +274,7 @@ actor HedgerowCLI {
     }
 
     private func runHedgerow(_ arguments: [String], timeout: TimeInterval = 30) async throws -> CLIResult {
-        guard let bin = Self.findHedgerowBinary() else {
+        guard let bin = binaryPathProvider() else {
             throw CLIError.binaryNotFound
         }
         return try await run(executable: bin, arguments: arguments, timeout: timeout)
@@ -289,7 +291,7 @@ actor HedgerowCLI {
 
     // MARK: - Loopback HTTP Poller
 
-    private func fetchLoopback(url: URL) async throws -> Data {
+    func fetchLoopback(url: URL) async throws -> Data {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" else {
             throw CLIError.invalidLoopbackURL
         }

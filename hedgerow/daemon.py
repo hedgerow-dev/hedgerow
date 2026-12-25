@@ -491,10 +491,11 @@ def daemon_pause(duration: str, state_path: Path | None = None) -> tuple[int, st
 
     with lock_ctx:
         target = state_path or daemon_state_path()
-        if read_daemon_state(target) is None:
-            return 1, "hedgerow daemon is not running"
-        raw = _read_raw_state(target)
+        raw = read_daemon_state(target)
         if raw is None:
+            return 1, "hedgerow daemon is not running"
+        url = str(raw.get("url", ""))
+        if not url or query_health(url, timeout=1.0) is None:
             return 1, "hedgerow daemon is not running"
         updated = dict(raw)
         updated["paused_until"] = until.isoformat()
@@ -824,14 +825,19 @@ def _shell_hook_line(shell: str) -> str:
 
 
 def _find_hook_block(lines: list[str]) -> tuple[int, int] | None:
-    start_idx: int | None = None
+    starts: list[int] = []
+    ends: list[int] = []
     for i, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
-        if stripped == _HOOK_START and start_idx is None:
-            start_idx = i
-        elif stripped == _HOOK_END and start_idx is not None:
-            return start_idx, i
-    return None
+        if stripped == _HOOK_START:
+            starts.append(i)
+        elif stripped == _HOOK_END:
+            ends.append(i)
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise ConfigError("corrupted hedgerow shell hook markers")
+    return starts[0], ends[0]
 
 
 def shell_install(
@@ -865,7 +871,10 @@ def shell_install(
     hook_line = _shell_hook_line(shell)
     block = f"{_HOOK_START}{eol}{hook_line}{eol}{_HOOK_END}{eol}"
     lines = original.splitlines(keepends=True)
-    span = _find_hook_block(lines)
+    try:
+        span = _find_hook_block(lines)
+    except ConfigError as exc:
+        return 2, f"{exc} in {target}; fix markers manually"
 
     if uninstall:
         if span is None:
@@ -958,8 +967,12 @@ def collect_shell_status(home: Path | None = None) -> dict[str, Any]:
         text, err = _safe_read_profile_text(profile_path)
         has_hook = False
         if text is not None:
-            has_block = _find_hook_block(text.splitlines(keepends=True)) is not None
-            has_hook = has_block or (f"hedgerow shell-hook {shell_id}" in text)
+            try:
+                has_block = _find_hook_block(text.splitlines(keepends=True)) is not None
+            except ConfigError as exc:
+                has_block = False
+                err = str(exc)
+            has_hook = has_block or (err is None and f"hedgerow shell-hook {shell_id}" in text)
         if has_hook:
             status = "connected"
             detail = "hedgerow shell hook configured"
