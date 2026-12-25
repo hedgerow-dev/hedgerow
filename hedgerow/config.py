@@ -145,6 +145,16 @@ class ProxySettings:
             return None
         return self.cache_dir if self.cache_dir is not None else cache_dir() / "proxy"
 
+    def effective_allowlist(self, *, use_default: bool = True) -> Path | None:
+        if self.allowlist is not None:
+            return self.allowlist
+        if not use_default:
+            return None
+        candidate = config_dir() / "buckthorn-allow.json"
+        if candidate.is_symlink() or not candidate.exists() or not candidate.is_file():
+            return None
+        return candidate
+
 
 @dataclass
 class GuardSettings:
@@ -163,6 +173,7 @@ class HedgerowConfig:
     audit_enabled: bool = True
     audit_log: Path | None = None
     source: Path | None = None
+    no_config: bool = False
 
     def effective_audit_log(self) -> Path | None:
         if not self.audit_enabled:
@@ -397,7 +408,7 @@ def load_config(
 ) -> HedgerowConfig:
     """Load config from --config or user XDG config.toml (never auto-loads repo files)."""
     if no_config:
-        return HedgerowConfig()
+        return HedgerowConfig(no_config=True)
 
     target: Path | None = None
     if explicit_path is not None:
