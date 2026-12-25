@@ -691,7 +691,7 @@ def test_serve_daemon_writes_nonce_and_status_omits_it(monkeypatch, tmp_path):
     assert isinstance(status, dict)
     assert status["daemon"]["running"] is True
     assert "nonce" not in status["daemon"]
-    assert "nonce" not in json.dumps(status)
+    assert nonce not in json.dumps(status)
 
 
 def test_real_daemon_nonce_when_supported(monkeypatch, tmp_path, capsys):
