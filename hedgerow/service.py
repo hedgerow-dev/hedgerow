@@ -202,6 +202,7 @@ def service_install(
     home: Path | None = None,
     config_path: Path | None = None,
     runner: Runner = subprocess.run,
+    stop_daemon: Callable[[], tuple[int, str]] | None = None,
 ) -> tuple[int, str]:
     """Install per-user login auto-start for systemd, launchd, or Windows."""
     try:
@@ -250,6 +251,7 @@ def service_install(
     pre_cmds: list[list[str]] = []
     if plat == "systemd":
         content = _render_systemd_unit(serve_argv)
+        pre_cmds = [["systemctl", "--user", "stop", "hedgerow"]]
         cmds = [
             ["systemctl", "--user", "daemon-reload"],
             ["systemctl", "--user", "enable", "--now", "hedgerow"],
@@ -271,6 +273,13 @@ def service_install(
 
     for cmd in pre_cmds:
         _run_cmd(runner, cmd)
+
+    if stop_daemon is not None:
+        stop_daemon()
+    elif home is None and runner is subprocess.run:
+        from hedgerow.daemon import daemon_down
+
+        daemon_down()
 
     for cmd in cmds:
         rc, msg = _run_cmd(runner, cmd)
@@ -389,3 +398,26 @@ def service_status(
         "installed": True,
         "detail": detail,
     }
+
+
+def service_restart_if_active(
+    platform: str = "auto",
+    *,
+    home: Path | None = None,
+    runner: Runner = subprocess.run,
+) -> tuple[bool, int, str]:
+    """Restart the OS-managed service when installed and active/loaded."""
+    st = service_status(platform, home=home, runner=runner)
+    if not st["installed"]:
+        return False, 0, ""
+    plat = str(st["platform"])
+    detail = str(st["detail"])
+    if plat == "systemd" and detail == "active":
+        rc, msg = _run_cmd(runner, ["systemctl", "--user", "restart", "hedgerow"])
+        return True, rc, msg
+    if plat == "launchd" and detail == "loaded":
+        rc, msg = _run_cmd(
+            runner, ["launchctl", "kickstart", "-k", f"{_launchd_domain()}/{_LAUNCHD_LABEL}"]
+        )
+        return True, rc, msg
+    return False, 0, ""

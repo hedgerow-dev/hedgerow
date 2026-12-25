@@ -69,6 +69,7 @@ from hedgerow.daemon import (
     run_doctor,
     shell_install,
 )
+from hedgerow.service import service_restart_if_active
 
 MAX_JSON_BODY_BYTES = 64 * 1024
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -482,6 +483,9 @@ def _restart_daemon_if_running(
         url = str(st.get("url") or "")
         if not url or query_health(url, nonce=_state_nonce(st)) is None:
             return False, None
+        handled, svc_rc, svc_msg = service_restart_if_active()
+        if handled:
+            return svc_rc == 0, None if svc_rc == 0 else svc_msg
         parsed = urllib.parse.urlparse(url)
         bind_host = parsed.hostname
         try:

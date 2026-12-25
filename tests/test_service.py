@@ -19,6 +19,7 @@ from hedgerow.service import (
     _validate_exec_path,
     detect_platform,
     service_install,
+    service_restart_if_active,
     service_status,
     service_uninstall,
 )
@@ -106,9 +107,10 @@ def test_service_systemd_install_dry_run_status_uninstall(tmp_path: Path) -> Non
     assert "RestartSec=5" in content
     assert "StartLimitIntervalSec=60" in content
     assert "StartLimitBurst=5" in content
-    assert len(runner.calls) == 2
-    assert runner.calls[0][0] == ["systemctl", "--user", "daemon-reload"]
-    assert runner.calls[1][0] == ["systemctl", "--user", "enable", "--now", "hedgerow"]
+    assert len(runner.calls) == 3
+    assert runner.calls[0][0] == ["systemctl", "--user", "stop", "hedgerow"]
+    assert runner.calls[1][0] == ["systemctl", "--user", "daemon-reload"]
+    assert runner.calls[2][0] == ["systemctl", "--user", "enable", "--now", "hedgerow"]
     assert all(kw["shell"] is False for _, kw in runner.calls)
 
     # Status reports installed.
@@ -385,3 +387,93 @@ def test_cli_service_dry_run_and_status_json(
     assert set(data) == {"platform", "target", "installed", "detail"}
     assert data["platform"] == "systemd"
     assert data["installed"] is False
+
+
+def test_service_install_stops_unmanaged_daemon_after_pre_cmds(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    events: list[str] = []
+
+    def _runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        events.append(" ".join(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _stop() -> tuple[int, str]:
+        events.append("stop_daemon")
+        return 0, "stopped"
+
+    # Dry-run never invokes stop_daemon.
+    rc, _ = service_install(
+        "systemd", dry_run=True, home=fake_home, runner=_runner, stop_daemon=_stop
+    )
+    assert rc == 0
+    assert events == []
+
+    # systemd: stop unit -> stop_daemon -> daemon-reload -> enable --now
+    rc, _ = service_install("systemd", home=fake_home, runner=_runner, stop_daemon=_stop)
+    assert rc == 0
+    assert events == [
+        "systemctl --user stop hedgerow",
+        "stop_daemon",
+        "systemctl --user daemon-reload",
+        "systemctl --user enable --now hedgerow",
+    ]
+
+    # launchd: bootout -> stop_daemon -> bootstrap
+    events.clear()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    plist_path = fake_home / "Library" / "LaunchAgents" / "dev.hedgerow.daemon.plist"
+    rc, _ = service_install("launchd", home=fake_home, runner=_runner, stop_daemon=_stop)
+    assert rc == 0
+    assert events == [
+        f"launchctl bootout gui/{uid} {plist_path}",
+        "stop_daemon",
+        f"launchctl bootstrap gui/{uid} {plist_path}",
+    ]
+
+
+def test_service_restart_if_active(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+
+    # Not installed -> unhandled
+    handled, rc, msg = service_restart_if_active(
+        "systemd", home=fake_home, runner=_RecordingRunner()
+    )
+    assert (handled, rc, msg) == (False, 0, "")
+
+    # systemd installed and active -> restart
+    unit_path = fake_home / ".config" / "systemd" / "user" / "hedgerow.service"
+    unit_path.parent.mkdir(parents=True)
+    unit_path.write_text("[Unit]\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def _systemd_active(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        out = "active\n" if "is-active" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    handled, rc, msg = service_restart_if_active("systemd", home=fake_home, runner=_systemd_active)
+    assert (handled, rc, msg) == (True, 0, "")
+    assert calls == [
+        ["systemctl", "--user", "is-active", "hedgerow"],
+        ["systemctl", "--user", "restart", "hedgerow"],
+    ]
+
+    # launchd installed and loaded -> kickstart -k
+    plist_path = fake_home / "Library" / "LaunchAgents" / "dev.hedgerow.daemon.plist"
+    plist_path.parent.mkdir(parents=True)
+    plist_path.write_bytes(b"plist")
+    calls.clear()
+
+    def _launchd_loaded(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    handled, rc, msg = service_restart_if_active("launchd", home=fake_home, runner=_launchd_loaded)
+    assert (handled, rc, msg) == (True, 0, "")
+    assert calls == [
+        ["launchctl", "print", f"gui/{uid}/dev.hedgerow.daemon"],
+        ["launchctl", "kickstart", "-k", f"gui/{uid}/dev.hedgerow.daemon"],
+    ]

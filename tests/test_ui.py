@@ -704,3 +704,41 @@ def test_sanitize_filename_reserved_and_upload_cleanup(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_restart_daemon_delegates_to_active_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hedgerow import ui_server as ui_mod
+
+    cfg = HedgerowConfig()
+    state = ui_mod.UIServerState(cfg, host="127.0.0.1")
+    called: list[str] = []
+
+    monkeypatch.setattr(
+        ui_mod,
+        "read_daemon_state",
+        lambda: {"url": "http://127.0.0.1:8787", "pid": 12345},
+    )
+    monkeypatch.setattr(
+        ui_mod,
+        "query_health",
+        lambda url, nonce=None: {"status": "ok"},
+    )
+    monkeypatch.setattr(
+        ui_mod,
+        "service_restart_if_active",
+        lambda: (called.append("service") or True, 0, ""),
+    )
+    monkeypatch.setattr(
+        ui_mod,
+        "daemon_down",
+        lambda: (called.append("down") or 0, ""),
+    )
+    monkeypatch.setattr(
+        ui_mod,
+        "daemon_up",
+        lambda *a, **kw: (called.append("up") or 0, ""),
+    )
+
+    restarted, err = ui_mod._restart_daemon_if_running(state, cfg)
+    assert (restarted, err) == (True, None)
+    assert called == ["service"]
