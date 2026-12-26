@@ -59,12 +59,28 @@ BYPASS_ENV_VARS = (
     "UV_INDEX",
     "NPM_CONFIG_REGISTRY",
     "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
     "PNPM_CONFIG_REGISTRY",
+    "PNPM_CONFIG_USERCONFIG",
+    "PNPM_CONFIG_GLOBALCONFIG",
     "YARN_REGISTRY",
     "PIP_CONFIG_FILE",
     "UV_CONFIG_FILE",
     "UV_INDEX_URL",
+    "PDM_CONFIG_FILE",
 )
+_NPM_PNPM_BYPASS_RE = re.compile(
+    r"^(?:npm|pnpm)_config_.*(?:registry|:registry|userconfig|globalconfig)$",
+    re.IGNORECASE,
+)
+
+
+def is_npm_pnpm_bypass_key(name: str) -> bool:
+    """Return True if env var name is a case-insensitive/scoped npm or pnpm config override."""
+    return bool(_NPM_PNPM_BYPASS_RE.fullmatch(name))
+
+
+_MAX_PAUSE_SECONDS = 3650 * 86400  # 10 years
 _PROXY_ENV_KEYS = (
     "PIP_INDEX_URL",
     "UV_DEFAULT_INDEX",
@@ -86,7 +102,6 @@ _HOOK_TOOLS = (
     "bun",
     "bunx",
     "pnpx",
-    "poetry",
     "pdm",
     "hf",
     "huggingface-cli",
@@ -154,49 +169,11 @@ _FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
         "-h",
         "help",
     ),
-    "yarn": (
-        "ls",
-        "list",
-        "view",
-        "info",
-        "outdated",
-        "whoami",
-        "--version",
-        "-v",
-        "--help",
-        "-h",
-        "help",
-    ),
+    "yarn": ("--version", "-v", "--help", "-h", "help"),
     "npx": ("--version", "-v", "-V", "--help", "-h"),
-    "bun": (
-        "ls",
-        "list",
-        "view",
-        "info",
-        "outdated",
-        "whoami",
-        "--version",
-        "-v",
-        "--help",
-        "-h",
-        "help",
-    ),
+    "bun": ("--version", "-v", "--help", "-h", "help"),
     "bunx": ("--version", "-v", "-V", "--help", "-h"),
     "pnpx": ("--version", "-v", "-V", "--help", "-h"),
-    "poetry": (
-        "--version",
-        "-V",
-        "--help",
-        "-h",
-        "help",
-        "about",
-        "show",
-        "env",
-        "version",
-        "check",
-        "config",
-        "debug",
-    ),
     "pdm": (
         "--version",
         "-V",
@@ -340,13 +317,28 @@ def _state_nonce(data: Mapping[str, Any] | None) -> str | None:
     return val if isinstance(val, str) and val else None
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
 def _loopback_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def query_health(url: str, timeout: float = 1.5, nonce: str | None = None) -> dict[str, Any] | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if not bkt_proxy.is_loopback(parsed.hostname):
         return None
     target = url.rstrip("/") + "/healthz"
     use_nonce = nonce if isinstance(nonce, str) and nonce else None
@@ -477,7 +469,7 @@ def _parse_entry_expiry(entry: Mapping[str, Any]) -> datetime | None:
     normalized = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
     try:
         dt = datetime.fromisoformat(normalized)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
@@ -498,6 +490,43 @@ def _earliest_expiry(
     return earliest
 
 
+def _invalidate_proxy_cache(proxy_state: Any) -> None:
+    """Clear CleanCache memory tables and regular cached files after allowlist expiry."""
+    cache = getattr(proxy_state, "cache", None)
+    if cache is None:
+        return
+    cache_lock = getattr(cache, "_lock", None)
+    c_ctx = (
+        cache_lock
+        if cache_lock is not None and hasattr(cache_lock, "__enter__")
+        else contextlib.nullcontext()
+    )
+    with c_ctx:
+        for attr in ("_clean_shas", "_url_to_sha", "_content_types"):
+            obj = getattr(cache, attr, None)
+            if obj is not None and hasattr(obj, "clear"):
+                obj.clear()
+        cache_dir = getattr(cache, "cache_dir", None)
+        if cache_dir is not None:
+            cdir = Path(cache_dir)
+            if not cdir.is_symlink() and cdir.is_dir():
+                for root, dirs, files in os.walk(cdir, topdown=False, followlinks=False):
+                    for name in files:
+                        p = Path(root, name)
+                        if p.is_symlink():
+                            continue
+                        with contextlib.suppress(OSError):
+                            st = os.lstat(p)
+                            if stat.S_ISREG(st.st_mode):
+                                p.unlink()
+                    for d in dirs:
+                        dp = Path(root, d)
+                        if dp.is_symlink():
+                            continue
+                        with contextlib.suppress(OSError):
+                            dp.rmdir()
+
+
 def _refresh_expired_allowlist(
     proxy_state: Any,
     now: datetime | None = None,
@@ -513,10 +542,17 @@ def _refresh_expired_allowlist(
         ref_now = now.astimezone(UTC)
     lock = getattr(proxy_state, "_lock", None)
     ctx = lock if lock is not None and hasattr(lock, "__enter__") else contextlib.nullcontext()
+    dropped = False
     with ctx:
+        before_allow = len(cfg.allow_entries)
+        before_ack = len(cfg.ack_entries)
         cfg.allow_entries = filter_expired_entries(cfg.allow_entries, now=ref_now)
         cfg.ack_entries = filter_expired_entries(cfg.ack_entries, now=ref_now)
-        return _earliest_expiry(cfg.allow_entries, cfg.ack_entries)
+        dropped = len(cfg.allow_entries) < before_allow or len(cfg.ack_entries) < before_ack
+        earliest = _earliest_expiry(cfg.allow_entries, cfg.ack_entries)
+    if dropped:
+        _invalidate_proxy_cache(proxy_state)
+    return earliest
 
 
 def _drain_blocked_events(
@@ -801,91 +837,108 @@ def daemon_up(
         return 2, str(exc)
 
     with lock_ctx:
-        target_state = daemon_state_path()
-        existing = read_daemon_state(target_state)
-        if existing is not None:
-            url = str(existing.get("url", ""))
-            if url and query_health(url, nonce=_state_nonce(existing)) is not None:
-                return 0, f"hedgerow daemon already running at {url} (pid {existing['pid']})"
-
-        ensure_private_dir(state_dir())
-        with contextlib.suppress(OSError):
-            target_state.unlink(missing_ok=True)
-
-        cmd = [
-            sys.executable,
-            "-P",
-            "-m",
-            "hedgerow",
-            "_serve",
-            "--host",
+        return _daemon_up_unlocked(
+            config,
             bind_host,
-            "--port",
-            str(bind_port),
-        ]
-        if explicit_config is not None:
-            cmd.extend(["--config", str(explicit_config.expanduser().resolve())])
-        elif config.source is not None:
-            cmd.extend(["--config", str(config.source.resolve())])
-        if allow_remote:
-            cmd.append("--allow-non-loopback")
+            bind_port,
+            explicit_config=explicit_config,
+            allow_remote=allow_remote,
+        )
 
-        log_path = daemon_log_path()
-        if log_path.is_symlink():
-            return 2, f"refusing symlink daemon log: {log_path}"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            log_fd = os.open(log_path, flags, 0o600)
-        except OSError as exc:
-            return 2, f"cannot open daemon log {log_path}: {exc}"
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(state_dir()),
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": log_fd,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            ) | getattr(subprocess, "DETACHED_PROCESS", 0)
-        else:
-            popen_kwargs["start_new_session"] = True
-        try:
-            proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
-        except OSError as exc:
-            return 2, f"failed to spawn daemon: {exc}"
-        finally:
-            os.close(log_fd)
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            rc = proc.poll()
-            if rc is not None:
-                tail = ""
-                with contextlib.suppress(OSError):
-                    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                    tail = "\n".join(lines[-5:])
-                msg = f"hedgerow daemon failed to start (exit {rc})"
-                return 1, f"{msg}\n{tail}" if tail else msg
-            st = _read_raw_state(target_state)
-            if st and st.get("pid") == proc.pid:
-                url = str(st.get("url", ""))
-                if url and query_health(url, timeout=0.5, nonce=_state_nonce(st)) is not None:
-                    return 0, f"hedgerow daemon listening at {url} (pid {proc.pid})"
-            time.sleep(0.05)
+def _daemon_up_unlocked(
+    config: HedgerowConfig,
+    bind_host: str,
+    bind_port: int,
+    *,
+    explicit_config: Path | None = None,
+    allow_remote: bool = False,
+) -> tuple[int, str]:
+    target_state = daemon_state_path()
+    existing = read_daemon_state(target_state)
+    if existing is not None:
+        url = str(existing.get("url", ""))
+        if url and query_health(url, nonce=_state_nonce(existing)) is not None:
+            return 0, f"hedgerow daemon already running at {url} (pid {existing['pid']})"
 
-        with contextlib.suppress(OSError):
-            proc.terminate()
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
+    ensure_private_dir(state_dir())
+    with contextlib.suppress(OSError):
+        target_state.unlink(missing_ok=True)
+
+    cmd = [
+        sys.executable,
+        "-P",
+        "-m",
+        "hedgerow",
+        "_serve",
+        "--host",
+        bind_host,
+        "--port",
+        str(bind_port),
+    ]
+    if explicit_config is not None:
+        cmd.extend(["--config", str(explicit_config.expanduser().resolve())])
+    elif config.source is not None:
+        cmd.extend(["--config", str(config.source.resolve())])
+    if allow_remote:
+        cmd.append("--allow-non-loopback")
+
+    log_path = daemon_log_path()
+    if log_path.is_symlink():
+        return 2, f"refusing symlink daemon log: {log_path}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        log_fd = os.open(log_path, flags, 0o600)
+    except OSError as exc:
+        return 2, f"cannot open daemon log {log_path}: {exc}"
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(state_dir()),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": log_fd,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+    except OSError as exc:
+        return 2, f"failed to spawn daemon: {exc}"
+    finally:
+        os.close(log_fd)
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            tail = ""
             with contextlib.suppress(OSError):
-                proc.kill()
-                proc.wait(timeout=1.0)
-        return 1, f"hedgerow daemon timed out waiting for /healthz (see {log_path})"
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                tail = "\n".join(lines[-5:])
+            msg = f"hedgerow daemon failed to start (exit {rc})"
+            return 1, f"{msg}\n{tail}" if tail else msg
+        st = _read_raw_state(target_state)
+        if st and st.get("pid") == proc.pid:
+            url = str(st.get("url", ""))
+            if url and query_health(url, timeout=0.5, nonce=_state_nonce(st)) is not None:
+                return 0, f"hedgerow daemon listening at {url} (pid {proc.pid})"
+        time.sleep(0.05)
+
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+            proc.wait(timeout=1.0)
+    return 1, f"hedgerow daemon timed out waiting for /healthz (see {log_path})"
 
 
-def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
+def _daemon_down_unlocked(state_path: Path | None = None) -> tuple[int, str]:
     target = state_path or daemon_state_path()
     raw = _read_raw_state(target)
     if raw is None:
@@ -929,6 +982,15 @@ def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
     return 1, f"hedgerow daemon (pid {pid}) did not exit within 5s"
 
 
+def daemon_down(state_path: Path | None = None) -> tuple[int, str]:
+    try:
+        lock_ctx = _daemon_lock()
+    except (OSError, ConfigError) as exc:
+        return 2, str(exc)
+    with lock_ctx:
+        return _daemon_down_unlocked(state_path=state_path)
+
+
 def _parse_pause_duration(spec: str) -> datetime:
     """Parse a pause duration like 15m, 1h, 2d, or 'until HH:MM' into a future UTC datetime."""
     raw = spec.strip()
@@ -953,7 +1015,12 @@ def _parse_pause_duration(spec: str) -> datetime:
         raise ConfigError(f"invalid pause duration: {exc}") from exc
     if seconds <= 0:
         raise ConfigError("pause duration must be greater than 0")
-    return datetime.now(UTC) + timedelta(seconds=seconds)
+    if seconds > _MAX_PAUSE_SECONDS:
+        raise ConfigError("pause duration exceeds 10 years")
+    try:
+        return datetime.now(UTC) + timedelta(seconds=seconds)
+    except OverflowError as exc:
+        raise ConfigError(f"pause duration overflows datetime: {raw!r}") from exc
 
 
 def _pause_info(state_data: dict[str, Any] | None) -> tuple[bool, str | None, int]:
@@ -965,7 +1032,7 @@ def _pause_info(state_data: dict[str, Any] | None) -> tuple[bool, str | None, in
         return False, None, 0
     try:
         dt = datetime.fromisoformat(raw.strip())
-    except ValueError:
+    except (ValueError, OverflowError):
         return False, None, 0
     if dt.tzinfo is None:
         return False, None, 0
@@ -1065,6 +1132,7 @@ def _is_active_proxy_npm_url(value: str, active_proxy_url: str | None) -> bool:
 
 def _bypass_vars(env: Mapping[str, str], active_proxy_url: str | None = None) -> list[str]:
     result: list[str] = []
+    seen: set[str] = set()
     for name in BYPASS_ENV_VARS:
         val = env.get(name, "").strip()
         if not val:
@@ -1074,6 +1142,17 @@ def _bypass_vars(env: Mapping[str, str], active_proxy_url: str | None = None) ->
         ):
             continue
         result.append(name)
+        seen.add(name)
+    for name, raw_val in env.items():
+        if name in seen or not is_npm_pnpm_bypass_key(name):
+            continue
+        val = raw_val.strip()
+        if not val:
+            continue
+        if name.lower().endswith("registry") and _is_active_proxy_npm_url(val, active_proxy_url):
+            continue
+        result.append(name)
+        seen.add(name)
     return result
 
 
@@ -1301,9 +1380,14 @@ def render_shell_hook(shell: str) -> str:
             "      fi",
             "    fi",
             '    local state_file="${state_base:-$HOME/.local/state}/hedgerow/daemon.json"',
-            '    if [ -r "$state_file" ] && [ ! -L "$state_file" ]'
-            " && command -v python3 >/dev/null 2>&1; then",
-            "      url=$(python3 -I - \"$state_file\" <<'PY'",
+            '    local _hr_py=""',
+            "    if command -v python3 >/dev/null 2>&1; then",
+            '      _hr_py="python3"',
+            "    elif command -v python >/dev/null 2>&1; then",
+            '      _hr_py="python"',
+            "    fi",
+            '    if [ -r "$state_file" ] && [ ! -L "$state_file" ] && [ -n "$_hr_py" ]; then',
+            '      url=$("$_hr_py" -I - "$state_file" <<\'PY\'',
             *_HOOK_PROBE_PY.splitlines(),
             "PY",
             "      )",
@@ -1314,9 +1398,19 @@ def render_shell_hook(shell: str) -> str:
             "    return $?",
             "  fi",
             '  if [ -n "$url" ]; then',
-            f"    command env {unset_args} \\",
+            "    local -a _hr_dyn_unset=()",
+            "    local _hr_k",
+            "    while IFS= read -r _hr_k; do",
+            '      [ -n "$_hr_k" ] && _hr_dyn_unset+=(-u "$_hr_k")',
+            "    done <<EOF",
+            "$(env | awk -F= '{k=tolower($1); "
+            "if (k ~ /^(npm|pnpm)_config_.*(registry|:registry|userconfig|globalconfig)$/) "
+            "print $1}')",
+            "EOF",
+            f'    command env {unset_args} ${{_hr_dyn_unset[@]+"${{_hr_dyn_unset[@]}}"}} \\',
             '      PIP_INDEX_URL="${url%/}/pypi/" \\',
             '      UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
+            '      PDM_PYPI_URL="${url%/}/pypi/" \\',
             '      npm_config_registry="${url%/}/npm/" \\',
             '      BUN_CONFIG_REGISTRY="${url%/}/npm/" \\',
             '      YARN_REGISTRY="${url%/}/npm/" \\',
@@ -1377,9 +1471,19 @@ def render_shell_hook(shell: str) -> str:
             "    end",
             '    if test -n "$url"',
             '        set -l clean (string trim -r -c / "$url")',
-            f"        command env {unset_args} \\",
+            "        set -l _hr_dyn_unset",
+            "        for _hr_k in (set -nx)",
+            "            set -l _hr_kl (string lower -- $_hr_k)",
+            "            set -l _hr_re "
+            "'^(npm|pnpm)_config_.*(registry|:registry|userconfig|globalconfig)$'",
+            "            if string match -qr $_hr_re -- $_hr_kl",
+            "                set -a _hr_dyn_unset -u $_hr_k",
+            "            end",
+            "        end",
+            f"        command env {unset_args} $_hr_dyn_unset \\",
             '            PIP_INDEX_URL="$clean/pypi/" \\',
             '            UV_DEFAULT_INDEX="$clean/pypi/" \\',
+            '            PDM_PYPI_URL="$clean/pypi/" \\',
             '            npm_config_registry="$clean/npm/" \\',
             '            BUN_CONFIG_REGISTRY="$clean/npm/" \\',
             '            YARN_REGISTRY="$clean/npm/" \\',
@@ -1481,6 +1585,7 @@ def render_shell_hook(shell: str) -> str:
             "        $proxyVars = @{",
             '            "PIP_INDEX_URL" = "$clean/pypi/"',
             '            "UV_DEFAULT_INDEX" = "$clean/pypi/"',
+            '            "PDM_PYPI_URL" = "$clean/pypi/"',
             '            "npm_config_registry" = "$clean/npm/"',
             '            "BUN_CONFIG_REGISTRY" = "$clean/npm/"',
             '            "YARN_REGISTRY" = "$clean/npm/"',
@@ -1489,6 +1594,14 @@ def render_shell_hook(shell: str) -> str:
             '            "HF_HUB_DISABLE_XET" = "1"',
             "        }",
             f"        $bypassVars = @({bypass_ps})",
+            "        $procEnv = [System.Environment]::GetEnvironmentVariables('Process')",
+            "        $npmRe = '^(npm|pnpm)_config_.*(registry|:registry|userconfig|globalconfig)$'",
+            "        foreach ($envItem in $procEnv.GetEnumerator()) {",
+            "            $ek = [string]$envItem.Key",
+            "            if ($ek -imatch $npmRe) {",
+            "                if ($bypassVars -notcontains $ek) { $bypassVars += $ek }",
+            "            }",
+            "        }",
             "        $saved = @{}",
             "        foreach ($k in ($proxyVars.Keys + $bypassVars)) {",
             '            $saved[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")',
@@ -1528,7 +1641,9 @@ def _powershell_profile_candidates(home: Path | None = None) -> list[Path]:
         for env_name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
             raw = os.environ.get(env_name, "").strip()
             if raw:
-                doc_roots.append(Path(raw).expanduser() / "Documents")
+                od_docs = Path(raw).expanduser() / "Documents"
+                if od_docs.is_dir():
+                    doc_roots.append(od_docs)
     doc_roots.append(base / "Documents")
 
     candidates: list[Path] = []
@@ -1930,21 +2045,49 @@ def reload_daemon_if_running(home: Path | None = None) -> dict[str, Any]:
         }
 
     parsed = urllib.parse.urlparse(url)
-    bind_host = parsed.hostname
+    bind_host = parsed.hostname if parsed.hostname is not None else cfg.proxy.host
     try:
-        bind_port = parsed.port
+        bind_port = parsed.port if parsed.port is not None else cfg.proxy.port
     except ValueError:
-        bind_port = None
-    down_rc, down_msg = daemon_down()
-    if down_rc != 0:
+        bind_port = cfg.proxy.port
+    allow_remote = cfg.proxy.allow_non_loopback
+    if not allow_remote and not bkt_proxy.is_loopback(bind_host):
         return {
             "running": True,
             "reloaded": False,
             "method": "restart",
-            "returncode": down_rc,
-            "detail": down_msg,
+            "returncode": 2,
+            "detail": (
+                f"refusing to bind non-loopback host {bind_host!r} without allow_non_loopback"
+            ),
         }
-    up_rc, up_msg = daemon_up(cfg, host=bind_host, port=bind_port, explicit_config=explicit_cfg)
+    try:
+        lock_ctx = _daemon_lock()
+    except (OSError, ConfigError) as exc:
+        return {
+            "running": True,
+            "reloaded": False,
+            "method": "restart",
+            "returncode": 2,
+            "detail": str(exc),
+        }
+    with lock_ctx:
+        down_rc, down_msg = _daemon_down_unlocked()
+        if down_rc != 0:
+            return {
+                "running": True,
+                "reloaded": False,
+                "method": "restart",
+                "returncode": down_rc,
+                "detail": down_msg,
+            }
+        up_rc, up_msg = _daemon_up_unlocked(
+            cfg,
+            bind_host,
+            bind_port,
+            explicit_config=explicit_cfg,
+            allow_remote=allow_remote,
+        )
     return {
         "running": True,
         "reloaded": up_rc == 0,

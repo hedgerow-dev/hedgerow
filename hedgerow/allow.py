@@ -21,8 +21,9 @@ from hedgerow.config import (
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_DURATION_RE = re.compile(r"^(\d+)([smhdw])$", re.IGNORECASE)
+_DURATION_RE = re.compile(r"^(\d+)([smhdw])$", re.IGNORECASE | re.ASCII)
 _DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_MAX_DURATION_SECONDS = 3650 * 86400  # 10 years
 _NON_BLOCKING_VERDICTS = frozenset({"", "clean", "cached"})
 DEFAULT_ALLOWLIST_NAME = "buckthorn-allow.json"
 
@@ -40,12 +41,18 @@ def parse_expires(value: str | None) -> str | None:
         if amount <= 0:
             raise ConfigError(f"expiration duration must be greater than 0: {value!r}")
         unit = match.group(2).lower()
-        target = datetime.now(UTC) + timedelta(seconds=amount * _DURATION_SECONDS[unit])
+        seconds = amount * _DURATION_SECONDS[unit]
+        if seconds > _MAX_DURATION_SECONDS:
+            raise ConfigError(f"expiration duration exceeds 10 years: {value!r}")
+        try:
+            target = datetime.now(UTC) + timedelta(seconds=seconds)
+        except OverflowError as exc:
+            raise ConfigError(f"expiration duration overflows datetime: {value!r}") from exc
         return target.isoformat()
     normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     try:
         dt = datetime.fromisoformat(normalized)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ConfigError(
             f"invalid expires value {value!r} (expected duration like 24h/7d or ISO-8601 timestamp)"
         ) from exc
@@ -67,7 +74,7 @@ def _is_entry_expired(entry: dict[str, Any], now_utc: datetime) -> bool:
     normalized = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
     try:
         dt = datetime.fromisoformat(normalized)
-    except ValueError:
+    except (ValueError, OverflowError):
         return True
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)

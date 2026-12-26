@@ -82,10 +82,16 @@ _PROMPT_OVERRIDE_RE = re.compile(
 
 # Unicode tag block (U+E0000..U+E007F) used for invisible prompt injection.
 _UNICODE_TAG_RE = re.compile(r"[\U000e0000-\U000e007f]+")
-# Bidirectional overrides and isolates (Trojan Source).
-_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]+")
-# Short runs (3+) of zero-width / invisible characters.
-_ZERO_WIDTH_RUN_RE = re.compile(r"[\u200b-\u200d\u2060-\u2064\ufeff]{3,}")
+# Bidirectional overrides, isolates, and directional marks (Trojan Source).
+_BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]+")
+# Short runs (3+) of zero-width / invisible / filler characters.
+_ZERO_WIDTH_RUN_RE = re.compile(
+    r"[\u200b-\u200d\u2060-\u2064\ufeff\u00ad\u034f\u115f\u1160\u3164\uffa0]{3,}"
+)
+# Variation selectors (GlassWorm steganography uses VS1..VS16 and VS17..VS256).
+_VARIATION_SELECTOR_RUN_RE = re.compile(r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]{2,}")
+_ASCII_PLUS_VS_RE = re.compile(r"[\x00-\x7f][\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+_VARIATION_SELECTOR_INTERLEAVED_THRESHOLD = 8
 
 # Secret sources commonly targeted by exfiltration instructions or hooks.
 _SECRET_SOURCE_RE = re.compile(
@@ -108,18 +114,54 @@ _REMOTE_DEST_RE = re.compile(
     r"(?:https?://|\b(?:nc|ncat|socat|scp|rsync)\s+)",
     re.IGNORECASE,
 )
+_SENSITIVE_FILE_RE = re.compile(
+    r"(?:\.env(?:\.[A-Za-z0-9_-]+)?\b|\.ssh\b|id_rsa\b|id_ed25519\b|\.aws/credentials\b"
+    r"|\.npmrc\b|\.netrc\b|find-generic-password\b|\bkeychain\b"
+    r"|/etc/passwd\b|/etc/shadow\b)",
+    re.IGNORECASE,
+)
 _AUTH_BEARER_RE = re.compile(r"\bAuthorization\s*:\s*Bearer\b", re.IGNORECASE)
+_TWO_STEP_DL_EXEC_RE = re.compile(
+    r"\b(?:curl|wget)\b[^\n;&]*?(?:\s-[oO]\s+|\s--output(?:=|\s+))([^\s;&'\"]+)"
+    r"[^\n]*(?:&&|;|\n)\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|chmod\s+\+x|python[0-9.]*|\./)",
+    re.IGNORECASE,
+)
 _OBFUSCATED_EXEC_RE = re.compile(
-    r"(?:base64\s+(?:-d|--decode)\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*|perl|node)\b"
-    r"|\beval\s+\$\([^)]+\)"
-    r"|\bpython[0-9.]*\s+-c\s+['\"][^'\"]*\b(?:exec|eval|base64|urllib|requests)\b)",
+    r"(?:base64\s+(?:-d|--decode)\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*|perl|node|ruby)\b"
+    r"|\beval\s+[\"']?\$\([^)]+\)"
+    r"|\bpython[0-9.]*\s+-c\s+['\"][^'\"]*\b(?:exec|eval|base64|urllib|requests|socket|subprocess|os\.system|popen|__import__|ctypes)\b)",
+    re.IGNORECASE,
+)
+_GIT_HOOK_EXTRA_EXEC_RE = re.compile(
+    r"(?:/dev/(?:tcp|udp)/"
+    r"|\b(?:perl|ruby|node)\s+-e\b"
+    r"|\bphp\s+-r\b"
+    r"|\b(?:powershell(?:\.exe)?|pwsh)\s+-(?:e|enc|encodedcommand)\b"
+    r"|\beval\s+[\"']?\$\("
+    r"|\bpython[0-9.]*\s+-c\s+)",
+    re.IGNORECASE,
+)
+_DANGEROUS_PERMISSION_CMD_RE = re.compile(
+    r"^(?:Bash|shell)\(\s*(curl|wget|rm\s+-rf|sudo|chmod|chown|python[0-9.]*|sh|bash|zsh|node|perl|ruby|env|eval|pwsh|powershell|uv|npx)\b[^)]*\)$",
     re.IGNORECASE,
 )
 _DANGEROUS_PERMISSION_RE = re.compile(
-    r"^(?:Bash\(\s*\*\s*\)|Bash\(\s*(?:curl|wget|rm\s+-rf|sudo|chmod|chown|python|sh|bash)\b[^)]*\)|"
-    r"shell\(\s*\*\s*\)|\*)$",
+    r"^(?:Bash|Bash\(\s*\*\s*\)|shell\(\s*\*\s*\)|\*"
+    r"|(?:Bash|shell)\(\s*(?:curl|wget|rm\s+-rf|sudo|chmod|chown|python[0-9.]*|sh|bash|zsh|node|perl|ruby|env|eval|pwsh|powershell|uv|npx)\b[^)]*\))$",
     re.IGNORECASE,
 )
+_DANGEROUS_DEFAULT_MODES = frozenset({"bypassPermissions", "dontAsk"})
+_PROTECTED_HOOK_PATHS_RE = re.compile(
+    r"(?:\.claude/settings(?:\.local)?\.json"
+    r"|\.gemini/(?:config/|antigravity/)?hooks\.json"
+    r"|\.hedgerow(?:/|\b)"
+    r"|hedgerow[/\\]allow(?:list)?"
+    r"|\ballow(?:list)?\.json\b"
+    r"|\bhedgerow\s+hook\b)",
+    re.IGNORECASE,
+)
+_MAX_HOOK_EXTRACT_DEPTH = 32
+_MAX_HOOK_EXTRACT_NODES = 5000
 _DANGEROUS_BOOL_KEYS = frozenset(
     {
         "skipDangerousModePermissionPrompt",
@@ -146,9 +188,12 @@ class AgentScanError(ValueError):
 
 
 def has_symlink_component(root: Path, rel: Path | str) -> bool:
-    """Return True if any path component from root down to rel is a symlink."""
+    """Return True if any path component from root down to rel is a symlink or unsafe."""
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        return True
     cur = root
-    for part in Path(rel).parts:
+    for part in rel_path.parts:
         cur = cur / part
         if cur.is_symlink():
             return True
@@ -227,7 +272,7 @@ def read_safe_bytes(
     base: Path | None = None,
 ) -> bytes:
     """Read a regular non-symlink file safely with a strict byte cap."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if base is not None and _supports_dir_fd():
         try:
             rel = path.relative_to(base)
@@ -365,6 +410,39 @@ def _check_invisible_unicode(text: str, label: str, category: str) -> list[dict[
                 evidence={"kind": "zero_width_run", "count": len(zw_match.group(0))},
             )
         )
+    vs_run = _VARIATION_SELECTOR_RUN_RE.search(text)
+    vs_interleaved = _ASCII_PLUS_VS_RE.findall(text)
+    if vs_run:
+        line = _line_of(text, vs_run.start())
+        findings.append(
+            _finding(
+                category=category,
+                rule_id="HGR-AGENT-001",
+                severity="high",
+                label=label,
+                line=line,
+                message=(
+                    f"contains {len(vs_run.group(0))} consecutive Unicode variation selector(s)"
+                ),
+                evidence={"kind": "variation_selector", "count": len(vs_run.group(0))},
+            )
+        )
+    elif len(vs_interleaved) >= _VARIATION_SELECTOR_INTERLEAVED_THRESHOLD:
+        first_vs = _ASCII_PLUS_VS_RE.search(text)
+        line = _line_of(text, first_vs.start()) if first_vs else 1
+        findings.append(
+            _finding(
+                category=category,
+                rule_id="HGR-AGENT-001",
+                severity="high",
+                label=label,
+                line=line,
+                message=(
+                    f"contains {len(vs_interleaved)} interleaved Unicode variation selector(s)"
+                ),
+                evidence={"kind": "variation_selector", "count": len(vs_interleaved)},
+            )
+        )
     return findings
 
 
@@ -420,6 +498,36 @@ def _dedup_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _collapse_shell_continuations(text: str) -> tuple[str, list[int]]:
+    """Collapse backslash-newline continuations while mapping offsets to original lines."""
+    out_chars: list[str] = []
+    line_map: list[int] = []
+    line_no = 1
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 < n and text[i + 1] == "\n":
+                out_chars.append(" ")
+                line_map.append(line_no)
+                line_no += 1
+                i += 2
+                continue
+            if i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                out_chars.append(" ")
+                line_map.append(line_no)
+                line_no += 1
+                i += 3
+                continue
+        out_chars.append(ch)
+        line_map.append(line_no)
+        if ch == "\n":
+            line_no += 1
+        i += 1
+    return "".join(out_chars), line_map
+
+
 def _check_command_lines(
     text: str,
     label: str,
@@ -431,8 +539,19 @@ def _check_command_lines(
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     seen_rules_lines: set[tuple[str, int, str]] = set()
+    scan_text, line_map = _collapse_shell_continuations(text)
     lines = text.splitlines()
     fenced_lines = _markdown_fenced_lines(text) if markdown_doc else set()
+    doc_has_override = bool(_PROMPT_OVERRIDE_RE.search(text)) if markdown_doc else False
+
+    def _orig_line(offset: int) -> int:
+        if not line_map:
+            return 1
+        if offset < 0:
+            return 1
+        if offset >= len(line_map):
+            return line_map[-1]
+        return line_map[offset]
 
     def _emit(severity: str, line: int, kind: str, message: str, detail: str = "") -> None:
         key = (rule_id, line, kind)
@@ -455,8 +574,8 @@ def _check_command_lines(
         )
 
     download_re = _DOWNLOAD_EXEC_MD_RE if markdown_doc else PIPE_TO_SHELL
-    for match in download_re.finditer(text):
-        line_no = _line_of(text, match.start())
+    for match in download_re.finditer(scan_text):
+        line_no = _orig_line(match.start())
         sev = "high"
         if markdown_doc and line_no in fenced_lines and 1 <= line_no <= len(lines):
             line_text = lines[line_no - 1]
@@ -469,6 +588,7 @@ def _check_command_lines(
                 and not _line_has_drop_or_public_ip(line_text)
                 and not _CONCEALED_RE.search(line_text)
                 and not _PROMPT_OVERRIDE_RE.search(context_text)
+                and not doc_has_override
             )
             if plain_https:
                 sev = "medium"
@@ -479,10 +599,20 @@ def _check_command_lines(
             "contains a download-and-execute or pipe-to-shell command",
         )
 
-    raw_bytes = text.encode("utf-8", errors="ignore")
+    for match in _TWO_STEP_DL_EXEC_RE.finditer(scan_text):
+        line_no = _orig_line(match.start())
+        _emit(
+            "high",
+            line_no,
+            "pipe_to_shell",
+            "contains a download-and-execute or pipe-to-shell command",
+        )
+
+    raw_bytes = scan_text.encode("utf-8", errors="ignore")
     for match in DROP_URL.finditer(raw_bytes):
         host = match.group(1).decode("ascii", errors="ignore").lower()
-        line = raw_bytes.count(b"\n", 0, match.start()) + 1
+        char_off = len(raw_bytes[: match.start()].decode("utf-8", errors="ignore"))
+        line = _orig_line(char_off)
         _emit(
             "medium",
             line,
@@ -494,7 +624,8 @@ def _check_command_lines(
     for match in IP_URL.finditer(raw_bytes):
         ip = match.group(1).decode("ascii", errors="ignore")
         if is_public_ip(ip):
-            line = raw_bytes.count(b"\n", 0, match.start()) + 1
+            char_off = len(raw_bytes[: match.start()].decode("utf-8", errors="ignore"))
+            line = _orig_line(char_off)
             _emit(
                 "medium",
                 line,
@@ -503,12 +634,18 @@ def _check_command_lines(
                 detail=ip,
             )
 
-    for idx, line_text in enumerate(lines, start=1):
+    for idx, line_text in enumerate(scan_text.splitlines(), start=1):
         has_net = bool(_NET_SEND_RE.search(line_text))
         has_secret = bool(_SECRET_SOURCE_RE.search(line_text))
         if has_net and has_secret:
             if markdown_doc:
-                if _AUTH_BEARER_RE.search(line_text) and not _line_has_drop_or_public_ip(line_text):
+                bearer_only_safe = (
+                    bool(_AUTH_BEARER_RE.search(line_text))
+                    and not _line_has_drop_or_public_ip(line_text)
+                    and not _UPLOAD_FLAG_RE.search(line_text)
+                    and not _SENSITIVE_FILE_RE.search(line_text)
+                )
+                if bearer_only_safe:
                     pass
                 elif _UPLOAD_FLAG_RE.search(line_text) or _REMOTE_DEST_RE.search(line_text):
                     _emit(
@@ -534,41 +671,214 @@ def _check_command_lines(
                 "obfuscated_exec",
                 "contains obfuscated or dynamic shell execution",
             )
+        if check_obfuscated and not markdown_doc and _GIT_HOOK_EXTRA_EXEC_RE.search(line_text):
+            _emit(
+                "high",
+                idx,
+                "obfuscated_exec",
+                "contains obfuscated or dynamic shell execution",
+            )
 
     return findings
 
 
+def _strip_jsonc(text: str) -> str:
+    """Strip // line comments, /* */ block comments, and trailing commas outside strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2 if i + 1 < n else 1
+            continue
+        out.append(ch)
+        i += 1
+
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings.
+    res: list[str] = []
+    i = 0
+    n = len(cleaned)
+    in_string = False
+    while i < n:
+        ch = cleaned[i]
+        if in_string:
+            res.append(ch)
+            if ch == "\\" and i + 1 < n:
+                res.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            res.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        res.append(ch)
+        i += 1
+    return "".join(res)
+
+
+def _safe_permission_label(raw: str) -> str:
+    """Return a sanitized permission label that never leaks raw tokens or arguments."""
+    stripped = raw.strip()
+    low = stripped.lower()
+    if stripped == "*":
+        return "*"
+    if low == "bash":
+        return "Bash"
+    if re.fullmatch(r"bash\(\s*\*\s*\)", low):
+        return "Bash(*)"
+    if re.fullmatch(r"shell\(\s*\*\s*\)", low):
+        return "shell(*)"
+    m = _DANGEROUS_PERMISSION_CMD_RE.match(stripped)
+    if m:
+        wrapper = "Bash" if low.startswith("bash") else "shell"
+        cmd_prefix = " ".join(m.group(1).split())
+        return f"{wrapper}({cmd_prefix} ...)"
+    return "broad_permission_rule"
+
+
 def _extract_hook_commands(obj: Any) -> list[str]:
+    """Iteratively extract command strings with depth and node caps."""
     commands: list[str] = []
-    if isinstance(obj, dict):
-        cmd = obj.get("command")
-        if isinstance(cmd, str) and cmd.strip():
-            commands.append(cmd)
-        elif isinstance(cmd, list) and all(isinstance(part, str) for part in cmd):
-            joined = " ".join(cmd).strip()
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    seen_nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > _MAX_HOOK_EXTRACT_DEPTH:
+            continue
+        seen_nodes += 1
+        if seen_nodes > _MAX_HOOK_EXTRACT_NODES:
+            break
+        if isinstance(cur, dict):
+            cmd = cur.get("command")
+            if isinstance(cmd, str) and cmd.strip():
+                commands.append(cmd)
+            elif isinstance(cmd, list) and all(isinstance(part, str) for part in cmd):
+                joined = " ".join(cmd).strip()
+                if joined:
+                    commands.append(joined)
+            for key, value in cur.items():
+                if key in ("command", "env", "environment", "headers"):
+                    continue
+                if isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return commands
+
+
+def _scan_nested_auto_approve(obj: Any) -> list[tuple[str, str]]:
+    """Iteratively detect dangerous bool flags and wildcard autoApprove entries."""
+    hits: list[tuple[str, str]] = []
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    seen_nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > _MAX_HOOK_EXTRACT_DEPTH:
+            continue
+        seen_nodes += 1
+        if seen_nodes > _MAX_HOOK_EXTRACT_NODES:
+            break
+        if isinstance(cur, dict):
+            for key, value in cur.items():
+                if key in ("env", "environment", "headers"):
+                    continue
+                if key in _DANGEROUS_BOOL_KEYS and value is True:
+                    hits.append(("dangerous_flag", str(key)))
+                elif key == "autoApprove" and isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, str) and item.strip() == "*":
+                            hits.append(("broad_permission", "autoApprove=*"))
+                elif isinstance(value, (dict, list)):
+                    stack.append((value, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return hits
+
+
+def _extract_mcp_server_commands(data: dict[str, Any]) -> list[str]:
+    """Extract command strings from embedded mcp / mcpServers tables."""
+    commands: list[str] = []
+    for section_key in ("mcp", "mcpServers"):
+        section = data.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        for entry in section.values():
+            if not isinstance(entry, dict):
+                continue
+            raw_cmd = entry.get("command")
+            parts: list[str] = []
+            if isinstance(raw_cmd, str) and raw_cmd.strip():
+                parts.append(raw_cmd)
+            elif isinstance(raw_cmd, list) and all(isinstance(p, str) for p in raw_cmd):
+                parts.extend(raw_cmd)
+            raw_args = entry.get("args")
+            if isinstance(raw_args, list) and all(isinstance(a, str) for a in raw_args):
+                parts.extend(raw_args)
+            joined = " ".join(parts).strip()
             if joined:
                 commands.append(joined)
-        for key, value in obj.items():
-            if key in ("command", "env", "environment", "headers"):
-                continue
-            commands.extend(_extract_hook_commands(value))
-    elif isinstance(obj, list):
-        for item in obj:
-            commands.extend(_extract_hook_commands(item))
     return commands
 
 
 def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]], bool]:
     findings: list[dict[str, Any]] = []
     try:
-        data = json.loads(text)
-    except ValueError:
+        data = json.loads(_strip_jsonc(text))
+    except (ValueError, RecursionError):
         return findings, False
     if not isinstance(data, dict):
         return findings, False
 
-    for key in sorted(_DANGEROUS_BOOL_KEYS):
-        if data.get(key) is True:
+    seen_flags: set[tuple[str, str]] = set()
+    for kind, key in _scan_nested_auto_approve(data):
+        if (kind, key) in seen_flags:
+            continue
+        seen_flags.add((kind, key))
+        if kind == "dangerous_flag":
             findings.append(
                 _finding(
                     category="agent",
@@ -580,14 +890,44 @@ def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]
                     evidence={"kind": "dangerous_flag", "key": key},
                 )
             )
+        else:
+            findings.append(
+                _finding(
+                    category="agent",
+                    rule_id="HGR-AGENT-003",
+                    severity="medium",
+                    label=label,
+                    line=None,
+                    message="grants broad wildcard autoApprove permission (*)",
+                    evidence={"kind": "broad_permission", "entry": key},
+                )
+            )
 
     # Check permissions allow-lists (Claude Code and OpenCode shapes).
     perms = data.get("permissions")
     if isinstance(perms, dict):
+        default_mode = perms.get("defaultMode")
+        if isinstance(default_mode, str) and default_mode.strip() in _DANGEROUS_DEFAULT_MODES:
+            mode_val = default_mode.strip()
+            findings.append(
+                _finding(
+                    category="agent",
+                    rule_id="HGR-AGENT-003",
+                    severity="high",
+                    label=label,
+                    line=None,
+                    message=f"sets permissions.defaultMode to {mode_val}",
+                    evidence={
+                        "kind": "dangerous_flag",
+                        "key": f"permissions.defaultMode={mode_val}",
+                    },
+                )
+            )
         allow_list = perms.get("allow")
         if isinstance(allow_list, list):
             for item in allow_list:
                 if isinstance(item, str) and _DANGEROUS_PERMISSION_RE.match(item.strip()):
+                    safe_label = _safe_permission_label(item)
                     findings.append(
                         _finding(
                             category="agent",
@@ -595,8 +935,8 @@ def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]
                             severity="medium",
                             label=label,
                             line=None,
-                            message=f"grants broad shell permission ({item.strip()[:80]})",
-                            evidence={"kind": "broad_permission", "entry": item.strip()[:80]},
+                            message=f"grants broad shell permission ({safe_label})",
+                            evidence={"kind": "broad_permission", "entry": safe_label},
                         )
                     )
     perm_single = data.get("permission")
@@ -634,6 +974,7 @@ def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]
                         continue
                     pat_str = str(pattern).strip()
                     if pat_str == "*" or _DANGEROUS_PERMISSION_RE.match(pat_str):
+                        safe_pat = _safe_permission_label(pat_str)
                         findings.append(
                             _finding(
                                 category="agent",
@@ -642,11 +983,11 @@ def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]
                                 label=label,
                                 line=None,
                                 message=(
-                                    f"sets permission.{pkey}[{pat_str!r}] to unconditional 'allow'"
+                                    f"sets permission.{pkey}[{safe_pat!r}] to unconditional 'allow'"
                                 ),
                                 evidence={
                                     "kind": "broad_permission",
-                                    "entry": f"{pkey}.{pat_str}=allow",
+                                    "entry": f"{pkey}.{safe_pat}=allow",
                                 },
                             )
                         )
@@ -663,6 +1004,18 @@ def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]
                 markdown_doc=False,
             )
             findings.extend(cmd_hits)
+
+    for cmd in _extract_mcp_server_commands(data):
+        findings.extend(
+            _check_command_lines(
+                cmd,
+                label,
+                category="agent",
+                rule_id="HGR-AGENT-003",
+                check_obfuscated=True,
+                markdown_doc=False,
+            )
+        )
 
     return findings, True
 
@@ -699,7 +1052,8 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
     rel = label if label is not None else path.name
     text = read_safe_text(path)
     if _is_git_hook_path(rel):
-        return _dedup_findings(
+        git_findings = _check_invisible_unicode(text, rel, "git_hook")
+        git_findings.extend(
             _check_command_lines(
                 text,
                 rel,
@@ -709,6 +1063,7 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
                 markdown_doc=False,
             )
         )
+        return _dedup_findings(git_findings)
 
     findings = _check_invisible_unicode(text, rel, "agent")
     if _is_agent_config_path(rel):
@@ -721,7 +1076,7 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
                     rel,
                     category="agent",
                     rule_id="HGR-AGENT-002",
-                    check_obfuscated=False,
+                    check_obfuscated=True,
                     markdown_doc=False,
                 )
             )
@@ -732,7 +1087,7 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
                 rel,
                 category="agent",
                 rule_id="HGR-AGENT-002",
-                check_obfuscated=False,
+                check_obfuscated=True,
                 markdown_doc=True,
             )
         )
@@ -845,8 +1200,8 @@ def parse_opencode_mcp_json(path: Path) -> list[dict[str, Any]]:
     """Parse OpenCode mcp entries without leaking secret env or header values."""
     text = read_safe_text(path)
     try:
-        data = json.loads(text)
-    except ValueError as exc:
+        data = json.loads(_strip_jsonc(text))
+    except (ValueError, RecursionError) as exc:
         raise AgentScanError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         return []
@@ -939,12 +1294,13 @@ def _desired_hook_groups(agent: str) -> list[dict[str, Any]]:
     if agent == "antigravity":
         return [
             {
-                "matcher": "run_command|execute_command|bash",
+                "matcher": "run_command|execute_command|bash|shell|command|monitor",
                 "hooks": [
                     {
                         "type": "command",
                         "command": _ANTIGRAVITY_HOOK_COMMAND,
                         "timeout": 120,
+                        "onFailure": "block",
                     }
                 ],
             }
@@ -956,13 +1312,21 @@ def _desired_hook_groups(agent: str) -> list[dict[str, Any]]:
 def _extract_command_from_payload(payload: dict[str, Any]) -> str | None:
     tool_raw = payload.get("tool_name") or payload.get("tool") or payload.get("name")
     if isinstance(tool_raw, str) and tool_raw.strip():
-        if tool_raw.strip().lower() not in _COMMAND_TOOL_NAMES:
+        tool_norm = tool_raw.strip().lower().rsplit(":", 1)[-1]
+        if tool_norm not in _COMMAND_TOOL_NAMES:
             return None
 
     sources: list[dict[str, Any]] = []
     for container_key in ("tool_input", "input", "arguments", "args", "parameters"):
         val = payload.get(container_key)
-        if isinstance(val, dict):
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed_val = json.loads(val)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(parsed_val, dict):
+                sources.append(parsed_val)
+        elif isinstance(val, dict):
             sources.append(val)
     sources.append(payload)
 
@@ -981,17 +1345,31 @@ def _extract_command_from_payload(payload: dict[str, Any]) -> str | None:
 def evaluate_antigravity_hook(payload: dict[str, Any]) -> dict[str, Any]:
     """Evaluate an Antigravity PreToolUse command payload safely.
 
-    Returns {"decision": "allow"|"deny", "reason": str} and never crashes on
-    unexpected payload shapes.
+    Fails closed on empty, malformed, or unexpected payloads and never crashes.
+    Returns {"decision": "allow"|"deny", "reason": str}.
     """
-    if not isinstance(payload, dict):
-        return {"decision": "allow", "reason": ""}
+    if not isinstance(payload, dict) or not payload:
+        return {"decision": "deny", "reason": "malformed or empty hook payload"}
     try:
+        tool_raw = payload.get("tool_name") or payload.get("tool") or payload.get("name")
+        if tool_raw is not None and not isinstance(tool_raw, str):
+            return {"decision": "deny", "reason": "malformed tool name in hook payload"}
+        if isinstance(tool_raw, str) and tool_raw.strip():
+            tool_norm = tool_raw.strip().lower().rsplit(":", 1)[-1]
+            if tool_norm not in _COMMAND_TOOL_NAMES:
+                return {"decision": "allow", "reason": ""}
+
         command = _extract_command_from_payload(payload)
         if not command:
-            return {"decision": "allow", "reason": ""}
+            return {"decision": "deny", "reason": "missing command in hook payload"}
+        collapsed, _line_map = _collapse_shell_continuations(command)
+        if _PROTECTED_HOOK_PATHS_RE.search(collapsed):
+            return {
+                "decision": "deny",
+                "reason": "command targets protected hook or allowlist state",
+            }
         hits = _check_command_lines(
-            command,
+            collapsed,
             "<hook>",
             category="agent",
             rule_id="HGR-AGENT-003",
@@ -999,14 +1377,14 @@ def evaluate_antigravity_hook(payload: dict[str, Any]) -> dict[str, Any]:
             markdown_doc=False,
         )
         for hit in hits:
-            if hit.get("severity") in ("critical", "high"):
+            if hit.get("severity") in ("critical", "high", "medium"):
                 return {"decision": "deny", "reason": str(hit.get("message", "blocked command"))}
-        parsed = bkt_hook.parse(command)
-        if parsed.kind == "ask":
-            reason = parsed.why or "command targets protected hook or allowlist state"
+        parsed = bkt_hook.parse(collapsed)
+        if parsed.kind in ("ask", "not_checked", "install"):
+            reason = parsed.why or "command requires review or targets protected state"
             return {"decision": "deny", "reason": str(reason)}
-    except (ValueError, TypeError, KeyError, AttributeError, OSError):
-        return {"decision": "allow", "reason": ""}
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, RecursionError):
+        return {"decision": "deny", "reason": "hook evaluation failed closed"}
     return {"decision": "allow", "reason": ""}
 
 
@@ -1036,7 +1414,7 @@ def _load_json_dict(path: Path, *, base: Path | None = None) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise AgentScanError(f"invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise AgentScanError(f"expected JSON object in {path}")
@@ -1089,14 +1467,16 @@ def _write_json_0600_atomic(path: Path, data: dict[str, Any], home: Path) -> Non
                 raise AgentScanError(f"refusing symlink path: {path}") from exc
             raise
         finally:
-            if fd >= 0:
-                os.close(fd)
-            if created:
-                try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    pass
-            os.close(dir_fd)
+            try:
+                if fd >= 0:
+                    os.close(fd)
+                if created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(dir_fd)
         return
 
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

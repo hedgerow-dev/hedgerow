@@ -52,7 +52,6 @@ ALL_HOOK_TOOLS = (
     "bun",
     "bunx",
     "pnpx",
-    "poetry",
     "pdm",
     "hf",
     "huggingface-cli",
@@ -487,7 +486,7 @@ def test_shell_hook_fastpaths_vs_install_commands(tmp_path: Path, shell: str) ->
         "npm --version",
         "pnpm info lodash",
         "yarn --version",
-        "bun outdated",
+        "bun --version",
         "npx --version",
         "hf whoami",
         "hf --help",
@@ -717,20 +716,22 @@ def test_reload_daemon_if_running(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         "detail": "restarted",
     }
 
-    # Unmanaged running daemon restarts via daemon_down + daemon_up preserving host/port.
+    # Unmanaged running daemon restarts under lock preserving host/port.
     captured_up: list[dict[str, Any]] = []
     monkeypatch.setattr(service_mod, "service_restart_if_active", lambda **_kw: (False, 0, ""))
     monkeypatch.setattr(
         daemon_mod,
         "read_daemon_state",
-        lambda: {"pid": os.getpid(), "url": "http://127.0.0.1:9911"},
+        lambda *_a: {"pid": os.getpid(), "url": "http://127.0.0.1:9911"},
     )
     monkeypatch.setattr(daemon_mod, "query_health", lambda *_a, **_kw: {"ok": True})
-    monkeypatch.setattr(daemon_mod, "daemon_down", lambda: (0, "stopped"))
+    monkeypatch.setattr(daemon_mod, "_daemon_down_unlocked", lambda **_kw: (0, "stopped"))
     monkeypatch.setattr(
         daemon_mod,
-        "daemon_up",
-        lambda *_a, **kw: captured_up.append(dict(kw)) or (0, "listening"),
+        "_daemon_up_unlocked",
+        lambda _cfg, bind_host, bind_port, **kw: (
+            captured_up.append({"host": bind_host, "port": bind_port, **kw}) or (0, "listening")
+        ),
     )
     res = reload_daemon_if_running()
     assert res["running"] is True
@@ -739,6 +740,21 @@ def test_reload_daemon_if_running(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert len(captured_up) == 1
     assert captured_up[0]["host"] == "127.0.0.1"
     assert captured_up[0]["port"] == 9911
+
+    # Non-loopback bind host is refused before stopping the running daemon.
+    down_calls: list[int] = []
+    monkeypatch.setattr(
+        daemon_mod,
+        "read_daemon_state",
+        lambda *_a: {"pid": os.getpid(), "url": "http://0.0.0.0:9911"},
+    )
+    monkeypatch.setattr(
+        daemon_mod, "_daemon_down_unlocked", lambda **_kw: down_calls.append(1) or (0, "stopped")
+    )
+    bad = reload_daemon_if_running()
+    assert bad["reloaded"] is False
+    assert bad["returncode"] == 2
+    assert down_calls == []
 
 
 # --- allow.py ---
@@ -1127,3 +1143,69 @@ def test_bypass_vars_ignores_active_proxy_npm_url_only() -> None:
             {"YARN_REGISTRY": bad, "NPM_CONFIG_REGISTRY": bad},
             active_proxy_url=active,
         ) == ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY"], bad
+
+
+def test_group_c_daemon_allow_and_hook_redteam_regressions(tmp_path: Path) -> None:
+    import threading
+
+    # 1. Expired allowlist entry invalidates CleanCache memory tables and files.
+    cache_dir = tmp_path / "cache"
+    sha_dir = cache_dir / ("a" * 64)
+    sha_dir.mkdir(parents=True)
+    cached_file = sha_dir / "bad.whl"
+    cached_file.write_bytes(b"data")
+
+    class _FakeCache:
+        def __init__(self, cdir: Path) -> None:
+            self._lock = threading.Lock()
+            self._clean_shas = {("pypi", "a" * 64)}
+            self._url_to_sha = {("pypi", "https://example/bad.whl"): "a" * 64}
+            self._content_types = {("pypi", "a" * 64): "application/octet-stream"}
+            self.cache_dir = cdir
+
+    class _FakeCfg:
+        def __init__(self) -> None:
+            past = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+            self.allow_entries = [{"rule": "R", "package": "bad", "expires_at": past}]
+            self.ack_entries = []
+
+    class _FakeState:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.config = _FakeCfg()
+            self.cache = _FakeCache(cache_dir)
+
+    st = _FakeState()
+    daemon_mod._refresh_expired_allowlist(st)
+    assert st.config.allow_entries == []
+    assert st.cache._clean_shas == set()
+    assert st.cache._url_to_sha == {}
+    assert st.cache._content_types == {}
+    assert not cached_file.exists()
+
+    # 2. Case-insensitive and scoped npm/pnpm bypass vars detected.
+    found = daemon_mod._bypass_vars(
+        {
+            "npm_config_@scope:registry": "https://evil.test/",
+            "PNPM_CONFIG_GLOBALCONFIG": "/tmp/evil.npmrc",
+            "PDM_CONFIG_FILE": "/tmp/evil.toml",
+        },
+        active_proxy_url="http://127.0.0.1:8787",
+    )
+    assert "npm_config_@scope:registry" in found
+    assert "PNPM_CONFIG_GLOBALCONFIG" in found
+    assert "PDM_CONFIG_FILE" in found
+
+    # 3. Huge duration rejected without OverflowError.
+    with pytest.raises(ConfigError):
+        parse_expires("99999999999d")
+    with pytest.raises(ConfigError):
+        daemon_mod._parse_pause_duration("99999999999d")
+
+    # 4. query_health rejects non-loopback hosts.
+    assert daemon_mod.query_health("http://93.184.216.34:8787") is None
+
+    # 5. poetry removed from shell hook tools and yarn/bun fast-paths tightened.
+    zsh_hook = render_shell_hook("zsh")
+    assert 'poetry() { _hedgerow_wrap "poetry"' not in zsh_hook
+    assert 'PDM_PYPI_URL="${url%/}/pypi/"' in zsh_hook

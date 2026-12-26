@@ -377,30 +377,42 @@ function renderStatus(data) {
 
 function combinedActivity() {
   const seen = new Set();
+  const seenLive = new Set();
   const rows = [];
   for (const ev of state.liveEvents) {
-    const key = `live:${ev.seq}:${ev.artifact}:${ev.verdict}`;
+    const verdict = String(ev.verdict || "clean");
+    const key = `live:${ev.seq}:${ev.artifact}:${verdict}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    seenLive.add(`${ev.sha256 || ""}|${ev.artifact || ""}|${verdict}`);
     rows.push({
       source: "live",
       ts: ev.ts || "",
       ecosystem: ev.ecosystem || "",
       artifact: ev.artifact || "",
       sha256: ev.sha256 || "",
-      verdict: ev.verdict || "clean",
+      verdict,
       rules: Array.isArray(ev.rules) ? ev.rules : [],
     });
   }
   for (const blk of state.auditBlocks) {
+    const verdict = String(blk.verdict || "flagged");
+    const dedupKey = `${blk.sha256 || ""}|${blk.artifact || ""}|${verdict}`;
+    if (seenLive.has(dedupKey)) continue;
+    let rules = [];
+    if (Array.isArray(blk.rules) && blk.rules.length > 0) {
+      rules = blk.rules;
+    } else if (Array.isArray(blk.rule_ids)) {
+      rules = blk.rule_ids.map((rid) => ({ rule_id: rid, severity: "high", message: "" }));
+    }
     rows.push({
       source: "audit",
       ts: blk.ts || "",
       ecosystem: blk.ecosystem || "",
       artifact: blk.artifact || "",
       sha256: blk.sha256 || "",
-      verdict: blk.verdict || "flagged",
-      rules: (blk.rule_ids || []).map((rid) => ({ rule_id: rid, severity: "high", message: "" })),
+      verdict,
+      rules,
     });
   }
   rows.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));

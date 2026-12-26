@@ -279,3 +279,31 @@ def test_audit_include_agents_defaults_off_when_lockfiles_and_mcp_disabled(tmp_p
     assert rc == 0
     assert report["counts"]["agent_files"] == 0
     assert not any(f["source"] == "buckthorn" for f in report["findings"])
+
+
+def test_sarif_start_line_static_description_and_member_uri() -> None:
+    report = {
+        "version": "0.2.0",
+        "versions": {"hedgerow": "0.2.0", "buckthorn": "0.1.0", "hayward": "0.1.0"},
+        "findings": [
+            {
+                "source": "buckthorn",
+                "category": "hf",
+                "rule_id": "HGR-HF-001",
+                "severity": "high",
+                "file": ".",
+                "member": "modeling_custom.py",
+                "target": ".",
+                "line": 7,
+                "message": "specific finding text with details",
+                "coverage_gap": False,
+                "evidence": {},
+            }
+        ],
+    }
+    sarif = render_sarif(report)
+    rule = sarif["runs"][0]["tool"]["driver"]["rules"][0]
+    assert rule["shortDescription"]["text"] == "Hedgerow security rule HGR-HF-001"
+    loc = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert loc["artifactLocation"]["uri"] == "modeling_custom.py"
+    assert loc["region"]["startLine"] == 7

@@ -488,3 +488,56 @@ def test_ancestor_symlink_under_state_dir_refused(
     out = tmp_path / "priv_policy.json"
     config.write_private_text(out, starter_policy_json("strict"), mode=0o600)
     assert stat.S_IMODE(out.stat().st_mode) == 0o600
+
+
+def test_mcp_policy_redteam_ssrf_redos_dictkeys_and_trifecta() -> None:
+    import time
+
+    from hedgerow.mcp_policy import (
+        GuardrailPolicy,
+        ToolRule,
+        _redact_private_keys,
+        builtin_policy,
+    )
+
+    # HIGH #11: linear private-key redaction (no quadratic ReDoS).
+    start = time.monotonic()
+    _, found = _redact_private_keys("-----BEGIN PRIVATE KEY-----" * 9000)
+    assert found is True
+    assert (time.monotonic() - start) < 0.25
+
+    # HIGH #7: dict keys, backslash URL, metadata host, NAT64, IDNA full-stop.
+    pol = builtin_policy("balanced")
+    state = SessionPolicyState(pol, "srv")
+    assert not state.evaluate_tool_call("t", {"http://169.254.169.254/latest": 1}).allowed
+    assert not state.evaluate_tool_call("t", {"u": "http://169.254.169.254\\@allowed.com/"}).allowed
+    assert not state.evaluate_tool_call("t", {"u": "http://metadata/computeMetadata/v1/"}).allowed
+    assert not state.evaluate_tool_call("t", {"u": "http://[64:ff9b::127.0.0.1]/"}).allowed
+    assert not state.evaluate_tool_call("t", {"u": "http://127\u30020\u30020\u30021/"}).allowed
+    assert not state.evaluate_tool_call("t", {"u": "ws://127.0.0.1:9222/json"}).allowed
+    assert not state.evaluate_tool_call("t", {"sk-1234567890abcdef123456": 1}).allowed
+
+    # HIGH #9: response redaction truncation fails closed.
+    sanitized, tags = state.inspect_tool_response(
+        "t", {"padding": [0] * 1025, "secret": "AKIA1234567890ABCDEF"}
+    )
+    assert "AKIA1234567890ABCDEF" not in json.dumps(sanitized)
+    assert "response_scan:truncated" in tags
+
+    # HIGH #8: balanced preset blocks unlisted tools under active trifecta.
+    tri_state = SessionPolicyState(builtin_policy("balanced"), "srv")
+    tri_state.untrusted_tainted = True
+    tri_state.sensitive_accessed = True
+    dec = tri_state.evaluate_tool_call("run_shell", {"cmd": "echo hi"})
+    assert not dec.allowed
+    assert "trifecta:blocked" in dec.audit_tags
+
+    # MED: deny-overrides glob precedence.
+    glob_pol = GuardrailPolicy(
+        tools=(
+            ToolRule(name="fs_*", action="allow", enforced_action="allow"),
+            ToolRule(name="fs_delete*", action="deny", enforced_action="deny"),
+        )
+    )
+    matched = glob_pol.match_tool_rule("fs_delete_all")
+    assert matched is not None and matched.action == "deny"

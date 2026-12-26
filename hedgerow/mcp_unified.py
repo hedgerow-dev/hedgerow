@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -243,11 +244,25 @@ def _require_str(arguments: dict[str, Any], key: str, *, allow_empty: bool = Fal
     return val
 
 
-def _require_safe_path_str(arguments: dict[str, Any], key: str) -> str:
+def _require_safe_path_str(arguments: dict[str, Any], key: str, *, root: Path | None = None) -> str:
     raw = _require_str(arguments, key)
     target = Path(raw).expanduser()
     if target.is_symlink():
         raise ValueError(f"refusing symlink path for argument {key!r}")
+    abs_target = Path(os.path.abspath(str(target)))
+    mac_aliases = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})  # noqa: S108
+    for parent in abs_target.parents:
+        if parent in mac_aliases:
+            continue
+        if parent.is_symlink():
+            raise ValueError(f"refusing symlink ancestor for argument {key!r}")
+    if root is not None:
+        resolved_root = Path(os.path.realpath(str(root)))
+        resolved_target = Path(os.path.realpath(str(abs_target)))
+        try:
+            resolved_target.relative_to(resolved_root)
+        except ValueError as exc:
+            raise ValueError(f"path for argument {key!r} is outside allowed root") from exc
     return raw
 
 
@@ -328,8 +343,9 @@ def _call_hedgerow_audit(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"path", "offline", "no_config"}))
     target = Path(_require_safe_path_str(arguments, "path"))
     offline = _optional_bool(arguments, "offline", False)
-    no_config = _optional_bool(arguments, "no_config", False)
-    cfg = load_config(no_config=no_config)
+    if _optional_bool(arguments, "no_config", False):
+        raise ValueError("no_config override is not permitted over MCP")
+    cfg = load_config(no_config=False)
     exit_code, report = audit_repo(target, cfg, offline=offline)
     return {"exit_code": exit_code, "report": report}
 
@@ -346,7 +362,9 @@ _TOOL_HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 }
 
 
-def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def dispatch_tool_call(
+    name: str, arguments: dict[str, Any], *, root: Path | None = None
+) -> dict[str, Any]:
     """Execute one unified MCP tool call and return an MCP CallToolResult dict.
 
     Raises KeyError if `name` is not a registered tool. Validation and runtime
@@ -361,6 +379,13 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "isError": True,
         }
     try:
+        if root is not None and name in (
+            "scan_path",
+            "scan_model_path",
+            "check_weight_values",
+            "hedgerow_audit",
+        ):
+            _require_safe_path_str(arguments, "path", root=root)
         payload = handler(arguments)
     except (AuditError, ConfigError, OSError, ValueError) as exc:
         return {
@@ -372,8 +397,19 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": f"internal error: {type(exc).__name__}"}],
             "isError": True,
         }
+    serialized = json.dumps(payload)
+    if len(serialized.encode("utf-8")) > MAX_LINE_BYTES:
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"tool response exceeds maximum size of {MAX_LINE_BYTES} bytes",
+                }
+            ],
+            "isError": True,
+        }
     return {
-        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "content": [{"type": "text", "text": serialized}],
         "isError": False,
     }
 
@@ -398,7 +434,7 @@ def _valid_id(raw: Any) -> bool:
     return isinstance(raw, (str, int)) and not isinstance(raw, bool)
 
 
-def _handle_request(msg: Any) -> dict[str, Any] | None:
+def _handle_request(msg: Any, *, root: Path | None = None) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         return _jsonrpc_error(None, ERR_INVALID_REQUEST, "request must be a JSON object")
 
@@ -467,7 +503,7 @@ def _handle_request(msg: Any) -> dict[str, Any] | None:
                 req_id, ERR_INVALID_PARAMS, "tools/call arguments must be an object"
             )
         try:
-            result = dispatch_tool_call(name, raw_args)
+            result = dispatch_tool_call(name, raw_args, root=root)
         except KeyError:
             return _jsonrpc_error(req_id, ERR_INVALID_PARAMS, f"unknown tool: {name}")
         return _jsonrpc_result(req_id, result)
@@ -542,6 +578,8 @@ def _write_message(stream: BinaryIO | TextIO, payload: dict[str, Any]) -> None:
 def serve_unified_mcp(
     stdin: BinaryIO | TextIO | None = None,
     stdout: BinaryIO | TextIO | None = None,
+    *,
+    root: Path | None = None,
 ) -> int:
     """Run the unified Hedgerow MCP server over stdio JSON-RPC 2.0."""
     in_stream: BinaryIO | TextIO = stdin if stdin is not None else sys.stdin.buffer
@@ -568,12 +606,12 @@ def serve_unified_mcp(
 
         try:
             msg = json.loads(stripped.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             _write_message(out_stream, _jsonrpc_error(None, ERR_PARSE, "invalid JSON"))
             continue
 
         try:
-            response = _handle_request(msg)
+            response = _handle_request(msg) if root is None else _handle_request(msg, root=root)
         except Exception as exc:
             raw_id = msg.get("id") if isinstance(msg, dict) else None
             err_id = raw_id if _valid_id(raw_id) else None

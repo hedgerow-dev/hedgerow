@@ -15,6 +15,7 @@ import importlib.machinery
 import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -405,12 +406,21 @@ def _run(argv: list[str]) -> int:
 
     env = os.environ.copy()
     if proxy_enabled:
-        bypasses = [k for k in BYPASS_ENV_VARS if env.get(k, "").strip()]
+        from hedgerow.daemon import is_npm_pnpm_bypass_key
+
+        bypasses = [
+            k
+            for k in env
+            if env.get(k, "").strip() and (k in BYPASS_ENV_VARS or is_npm_pnpm_bypass_key(k))
+        ]
+        for k in list(bypasses):
+            env.pop(k, None)
         for k in BYPASS_ENV_VARS:
             env.pop(k, None)
         if bypasses and not args.quiet:
+            names = ", ".join(sorted(bypasses))
             print(
-                f"hedgerow: warning: {', '.join(bypasses)} set; stripped so installs use the proxy",
+                f"hedgerow: warning: {names} set; stripped so installs use the proxy",
                 file=sys.stderr,
             )
 
@@ -468,7 +478,9 @@ def _run(argv: list[str]) -> int:
 
             stack.callback(_stop_proxy)
             env.update(proxy_mod.proxy_env_vars(base_url))
+            pypi_url = f"{base_url.rstrip('/')}/pypi/"
             npm_url = f"{base_url.rstrip('/')}/npm/"
+            env["PDM_PYPI_URL"] = pypi_url
             env["YARN_NPM_REGISTRY_SERVER"] = npm_url
             env["BUN_CONFIG_REGISTRY"] = npm_url
             env["YARN_REGISTRY"] = npm_url
@@ -799,6 +811,29 @@ def _cmd_config(argv: list[str]) -> int:
     return 0
 
 
+def _sanitize_terminal(value: Any) -> str:
+    """Strip ANSI escape sequences and ASCII control characters before terminal output."""
+    text = str(value if value is not None else "")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _clean_package_name(artifact: str) -> str:
+    name = artifact.strip()
+    for suffix in (".whl", ".tar.gz", ".tgz", ".zip"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if "-" in name and "/" not in name:
+        return name.split("-", 1)[0]
+    return name
+
+
 def _cmd_log(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hedgerow log")
     parser.add_argument("--config", type=Path, default=None)
@@ -825,10 +860,15 @@ def _cmd_log(argv: list[str]) -> int:
         return 0
     for ev in events:
         if ev.get("event") == "block":
-            rules = ", ".join(ev.get("rule_ids") or []) or str(ev.get("verdict") or "blocked")
+            raw_rids = ev.get("rule_ids")
+            rids_list = (
+                [_sanitize_terminal(r) for r in raw_rids] if isinstance(raw_rids, list) else []
+            )
+            rules = ", ".join(rids_list) or _sanitize_terminal(ev.get("verdict") or "blocked")
             print(
-                f"{ev.get('ts', '')}  BLOCK  {ev.get('artifact', '?')}  "
-                f"verdict={ev.get('verdict', '?')}  rules={rules}"
+                f"{_sanitize_terminal(ev.get('ts', ''))}  BLOCK  "
+                f"{_sanitize_terminal(ev.get('artifact', '?'))}  "
+                f"verdict={_sanitize_terminal(ev.get('verdict', '?'))}  rules={rules}"
             )
             continue
         counts = ev.get("counts") or {}
@@ -839,8 +879,11 @@ def _cmd_log(argv: list[str]) -> int:
             + int(counts.get("blocked_size_cap", 0))
             + int(counts.get("blocked_disallowed_url", 0))
         )
+        ts_s = _sanitize_terminal(ev.get("ts", ""))
+        cmd_s = _sanitize_terminal(ev.get("cmd", "?"))
+        exit_s = _sanitize_terminal(ev.get("exit_code", "?"))
         print(
-            f"{ev.get('ts', '')}  cmd={ev.get('cmd', '?')}  exit={ev.get('exit_code', '?')}  "
+            f"{ts_s}  cmd={cmd_s}  exit={exit_s}  "
             f"scanned={counts.get('clean_scans', 0)}  blocked={blocked}"
         )
     return 0
@@ -1149,12 +1192,22 @@ def _cmd_hook(argv: list[str]) -> int:
     if argv and argv[0] == "antigravity":
         from hedgerow.agent_scan import evaluate_antigravity_hook
 
+        max_hook_bytes = 1024 * 1024
         try:
-            raw = sys.stdin.read(1024 * 1024)
-            payload = json.loads(raw) if raw.strip() else {}
+            raw = sys.stdin.read(max_hook_bytes + 1)
+            if len(raw) > max_hook_bytes:
+                print(json.dumps({"decision": "deny", "reason": "hook payload exceeds 1 MiB"}))
+                return 0
+            if not raw.strip():
+                print(json.dumps({"decision": "deny", "reason": "empty hook JSON payload"}))
+                return 0
+            payload = json.loads(raw)
             if not isinstance(payload, dict):
-                payload = {}
-        except (OSError, ValueError):
+                print(
+                    json.dumps({"decision": "deny", "reason": "hook payload must be a JSON object"})
+                )
+                return 0
+        except (OSError, ValueError, RecursionError):
             print(json.dumps({"decision": "deny", "reason": "invalid hook JSON payload"}))
             return 0
         print(json.dumps(evaluate_antigravity_hook(payload)))
@@ -1239,7 +1292,7 @@ def _cmd_audit(argv: list[str]) -> int:
                 include_models=not args.no_models,
                 include_lockfiles=not args.no_lockfiles,
                 include_mcp=not args.no_mcp,
-                include_agents=not args.no_agents,
+                include_agents=False if args.no_agents else None,
                 fail_on=args.fail_on,
                 fail_on_coverage=args.fail_on_coverage,
                 exclude=args.exclude,
@@ -1330,29 +1383,46 @@ def _cmd_allow(argv: list[str]) -> int:
             if args.json:
                 print(json.dumps(ev, indent=2))
             else:
-                rules_list = list(ev.get("rule_ids") or [])
-                rules = ", ".join(rules_list) or str(ev.get("verdict") or "")
-                artifact = str(ev.get("artifact") or "?")
-                eco = str(ev.get("ecosystem") or "")
-                sha = str(ev.get("sha256") or "")
+                raw_rules = ev.get("rule_ids")
+                raw_rules_list = [str(r) for r in raw_rules] if isinstance(raw_rules, list) else []
+                rules_list = [_sanitize_terminal(r) for r in raw_rules_list]
+                rules = ", ".join(rules_list) or _sanitize_terminal(ev.get("verdict") or "")
+                raw_artifact = str(ev.get("artifact") or "?")
+                raw_eco = str(ev.get("ecosystem") or "")
+                raw_sha = str(ev.get("sha256") or "")
+                artifact = _sanitize_terminal(raw_artifact)
+                eco = _sanitize_terminal(raw_eco)
+                sha = _sanitize_terminal(raw_sha)
+                ts_s = _sanitize_terminal(ev.get("ts", ""))
+                verdict_s = _sanitize_terminal(ev.get("verdict", "?"))
                 print(
-                    f"{ev.get('ts', '')}  {artifact}  "
-                    f"ecosystem={eco or '?'}  verdict={ev.get('verdict', '?')}  "
+                    f"{ts_s}  {artifact}  "
+                    f"ecosystem={eco or '?'}  verdict={verdict_s}  "
                     f"rules={rules}" + (f"  sha256={sha}" if sha else "")
                 )
-                first_rule = rules_list[0] if rules_list else "<RULE_ID>"
-                if ev.get("verdict") == "not_verified" and sha:
-                    print(
-                        f"suggest: hedgerow allow ack --rule {first_rule} "
-                        f"--package {artifact} --version <VERSION> --sha256 {sha} "
-                        '--reason "reviewed" --expires 7d'
-                    )
-                else:
-                    eco_flag = f" --ecosystem {eco}" if eco else ""
-                    print(
-                        f"suggest: hedgerow allow add --rule {first_rule} "
-                        f'--package {artifact}{eco_flag} --reason "reviewed" --expires 7d'
-                    )
+                first_rule_raw = raw_rules_list[0] if raw_rules_list else "<RULE_ID>"
+                pkg_raw = _clean_package_name(raw_artifact)
+                unsafe_suggest = any(
+                    _has_control_chars(v) for v in (first_rule_raw, pkg_raw, raw_eco, raw_sha)
+                )
+                if not unsafe_suggest:
+                    import shlex
+
+                    q_rule = shlex.quote(first_rule_raw)
+                    q_pkg = shlex.quote(pkg_raw)
+                    if ev.get("verdict") == "not_verified" and raw_sha:
+                        q_sha = shlex.quote(raw_sha)
+                        print(
+                            f"suggest: hedgerow allow ack --rule {q_rule} "
+                            f"--package {q_pkg} --version <VERSION> --sha256 {q_sha} "
+                            '--reason "reviewed" --expires 7d'
+                        )
+                    else:
+                        eco_flag = f" --ecosystem {shlex.quote(raw_eco)}" if raw_eco else ""
+                        print(
+                            f"suggest: hedgerow allow add --rule {q_rule} "
+                            f'--package {q_pkg}{eco_flag} --reason "reviewed" --expires 7d'
+                        )
             return 0
         if args.action == "add":
             expires_at = parse_expires(args.expires)

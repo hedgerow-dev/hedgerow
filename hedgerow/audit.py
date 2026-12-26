@@ -149,8 +149,11 @@ _HF_MARKER_FILES = (
 
 
 def _has_symlink_component(root: Path, rel: str) -> bool:
+    rel_path = Path(rel)
+    if rel_path.is_absolute():
+        return True
     cur = root
-    for part in Path(rel).parts:
+    for part in rel_path.parts:
         cur = cur / part
         if cur.is_symlink():
             return True
@@ -181,7 +184,7 @@ def _is_hf_model_folder(root: Path) -> bool:
         return False
     try:
         data = json.loads(read_safe_text(cfg_path, base=root))
-    except (AgentScanError, OSError, ValueError):
+    except (AgentScanError, OSError, ValueError, RecursionError):
         return False
     return isinstance(data, dict) and any(k in data for k in _HF_CONFIG_KEYS)
 
@@ -207,9 +210,9 @@ def _discover_mcp_configs(root: Path) -> tuple[list[tuple[str, Any]], list[dict[
         if not candidate.is_file():
             continue
         try:
-            text = bkt_lock.read_lockfile_text(candidate)
+            text = read_safe_text(candidate, base=root)
             entries = bkt_mcp.servers(text)
-        except (OSError, ValueError) as exc:
+        except (AgentScanError, OSError, ValueError, RecursionError) as exc:
             skipped.append({"target": rel, "category": "mcp", "reason": str(exc)})
             continue
         if entries is not None:
@@ -266,7 +269,11 @@ def audit_repo(
             try:
                 hf_result = bkt_hf.scan_folder(root)
                 hf_result.path = ""
-                findings.extend(_normalize_bkt_results("hf", ".", [hf_result], allow, ack))
+                hf_findings = _normalize_bkt_results("hf", ".", [hf_result], allow, ack)
+                for item in hf_findings:
+                    if item.get("file") == "." and item.get("member"):
+                        item["file"] = item["member"]
+                findings.extend(hf_findings)
             except (OSError, ValueError) as exc:
                 skipped.append({"target": ".", "category": "hf", "reason": str(exc)})
 
@@ -426,23 +433,23 @@ def render_sarif(report: dict[str, Any]) -> dict[str, Any]:
         if rid not in rules_by_id:
             rules_by_id[rid] = {
                 "id": rid,
-                "shortDescription": {"text": f["message"]},
+                "shortDescription": {"text": f"Hedgerow security rule {rid}"},
                 "properties": {"source": f["source"], "category": f["category"]},
             }
         raw_file = f.get("file") or f["target"]
+        if raw_file == "." and f.get("member"):
+            raw_file = f["member"]
         uri = urllib.parse.quote(str(raw_file), safe="/")
+        phys_loc: dict[str, Any] = {"artifactLocation": {"uri": uri}}
+        line_no = f.get("line")
+        if isinstance(line_no, int) and not isinstance(line_no, bool) and line_no >= 1:
+            phys_loc["region"] = {"startLine": line_no}
         results.append(
             {
                 "ruleId": rid,
                 "level": "note" if f["coverage_gap"] else _SARIF_LEVEL.get(f["severity"], "note"),
                 "message": {"text": f["message"]},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": uri},
-                        }
-                    }
-                ],
+                "locations": [{"physicalLocation": phys_loc}],
                 "properties": {
                     "source": f["source"],
                     "category": f["category"],

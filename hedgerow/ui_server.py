@@ -61,7 +61,7 @@ from hedgerow.config import (
     update_user_config,
 )
 from hedgerow.daemon import (
-    BYPASS_ENV_VARS,
+    _bypass_vars,
     _state_nonce,
     cache_clear,
     cache_status,
@@ -447,7 +447,7 @@ def _collect_ui_shells() -> dict[str, Any]:
                 "detail": detail,
             }
         )
-    return {"targets": targets, "bypass_env": [k for k in BYPASS_ENV_VARS if os.environ.get(k)]}
+    return {"targets": targets, "bypass_env": _bypass_vars(os.environ)}
 
 
 def _claude_settings_path() -> Path:
@@ -1205,7 +1205,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     file=file_val,
                     expires_at=expires_at,
                 )
-            except (ValueError, ConfigError, OSError) as exc:
+            except (ValueError, OverflowError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
             restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
@@ -1240,7 +1240,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     reason=reason,
                     expires_at=expires_at,
                 )
-            except (ValueError, ConfigError, OSError) as exc:
+            except (ValueError, OverflowError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
             restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
@@ -1326,7 +1326,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if shell not in _VALID_SHELLS:
                 self._send_json(400, {"error": f"unsupported shell: {shell}"})
                 return
-            uninstall = bool(body.get("uninstall", False))
+            raw_uninstall = body.get("uninstall", False)
+            if not isinstance(raw_uninstall, bool):
+                self._send_json(400, {"error": "uninstall must be a boolean"})
+                return
+            uninstall = raw_uninstall
             if shell == "claude-code":
                 action = "uninstall" if uninstall else "install"
                 rc, msg = _run_capture_hook(action, dry_run=True)
@@ -1360,7 +1364,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if shell not in _VALID_SHELLS:
                 self._send_json(400, {"error": f"unsupported shell: {shell}"})
                 return
-            uninstall = bool(body.get("uninstall", False))
+            raw_uninstall = body.get("uninstall", False)
+            if not isinstance(raw_uninstall, bool):
+                self._send_json(400, {"error": "uninstall must be a boolean"})
+                return
+            uninstall = raw_uninstall
             if shell == "claude-code":
                 action = "uninstall" if uninstall else "install"
                 rc, msg = _run_capture_hook(action, dry_run=False)

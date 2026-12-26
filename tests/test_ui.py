@@ -977,6 +977,24 @@ def test_ui_audit_host_allowlist_busy_and_antigravity_preview(
         )
         assert status == 200
         assert json.loads(raw.decode("utf-8"))["entry"]["expires_at"]
+
+        # Non-boolean uninstall must be rejected with 400.
+        status, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/shells/preview",
+            body=json.dumps({"shell": "antigravity", "uninstall": "false"}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 400
+        status, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/shells/apply",
+            body=json.dumps({"shell": "antigravity", "uninstall": "false"}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 400
     finally:
         server.shutdown()
         server.server_close()

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import errno
+import io
 import os
 import stat
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,7 @@ from hedgerow.config import ConfigError
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _MAX_EXTENSION_FILE_BYTES = 2 * 1024 * 1024
 _MAX_EXTENSION_TOTAL_BYTES = 20 * 1024 * 1024
+_MAX_OLLAMA_SCAN_BYTES = 64 * 1024 * 1024
 _MAX_EXTENSION_FILES = 300
 _EXTENSION_SCAN_SUFFIXES = (
     ".js",
@@ -233,18 +237,18 @@ def _scan_json_mcp_config(
             spec = entry[1]
             cmd = spec.get("command")
             args = spec.get("args") if isinstance(spec.get("args"), list) else []
-            url = spec.get("url")
+            url = spec.get("url") or spec.get("serverUrl")
         elif isinstance(entry, dict):
             name = str(entry.get("name", "unknown"))
             cmd = entry.get("command")
             args = entry.get("args") if isinstance(entry.get("args"), list) else []
-            url = entry.get("url")
+            url = entry.get("url") or entry.get("serverUrl")
         else:
             name = str(getattr(entry, "name", "unknown"))
             cmd = getattr(entry, "command", None)
             raw_args = getattr(entry, "args", ())
             args = list(raw_args) if isinstance(raw_args, (list, tuple)) else []
-            url = getattr(entry, "url", None)
+            url = getattr(entry, "url", None) or getattr(entry, "server_url", None)
         server_names.append(name)
         findings.extend(
             _check_mcp_entry_text(
@@ -330,29 +334,33 @@ def _audit_global_mcp(
         except (AgentScanError, OSError, ValueError) as exc:
             skipped.append({"target": codex_label, "category": "mcp", "reason": str(exc)})
 
-    # OpenCode opencode.json
-    oc_rel = Path(".config/opencode/opencode.json")
-    oc_label = "~/" + oc_rel.as_posix()
-    if has_symlink_component(home, oc_rel):
-        skipped.append({"target": oc_label, "category": "mcp", "reason": "symlink refused"})
-    elif (home / oc_rel).exists():
-        try:
-            entries = parse_opencode_mcp_json(home / oc_rel)
-            if entries:
-                components.append(
-                    {
-                        "client": "opencode",
-                        "path": oc_label,
-                        "servers": [e["name"] for e in entries],
-                        "env_keys": {e["name"]: e["env_keys"] for e in entries if e["env_keys"]},
-                    }
-                )
-            for e in entries:
-                findings.extend(
-                    _check_mcp_entry_text(oc_label, e["name"], e["command"], e["args"], e["url"])
-                )
-        except (AgentScanError, OSError, ValueError) as exc:
-            skipped.append({"target": oc_label, "category": "mcp", "reason": str(exc)})
+    for oc_name in ("opencode.json", "opencode.jsonc"):
+        oc_rel = Path(".config/opencode") / oc_name
+        oc_label = "~/" + oc_rel.as_posix()
+        if has_symlink_component(home, oc_rel):
+            skipped.append({"target": oc_label, "category": "mcp", "reason": "symlink refused"})
+        elif (home / oc_rel).exists():
+            try:
+                entries = parse_opencode_mcp_json(home / oc_rel)
+                if entries:
+                    components.append(
+                        {
+                            "client": "opencode",
+                            "path": oc_label,
+                            "servers": [e["name"] for e in entries],
+                            "env_keys": {
+                                e["name"]: e["env_keys"] for e in entries if e["env_keys"]
+                            },
+                        }
+                    )
+                for e in entries:
+                    findings.extend(
+                        _check_mcp_entry_text(
+                            oc_label, e["name"], e["command"], e["args"], e["url"]
+                        )
+                    )
+            except (AgentScanError, OSError, ValueError) as exc:
+                skipped.append({"target": oc_label, "category": "mcp", "reason": str(exc)})
 
     return components, findings, skipped
 
@@ -519,9 +527,15 @@ def _audit_extensions(
                     raw = read_safe_bytes(
                         entry, max_bytes=_MAX_EXTENSION_TOTAL_BYTES, base=ext_root
                     )
+                    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                        total_uncompressed = sum(info.file_size for info in zf.infolist())
+                    if total_uncompressed > _MAX_EXTENSION_TOTAL_BYTES:
+                        raise AgentScanError(
+                            f"decompressed size exceeds {_MAX_EXTENSION_TOTAL_BYTES} bytes"
+                        )
                     members, read_findings = bkt_scan.read_archive(entry, data=raw)
                     vsix_findings = bkt_vsix.scan_vsix(members, read_findings)
-                except (AgentScanError, OSError, ValueError) as exc:
+                except (AgentScanError, OSError, ValueError, zipfile.BadZipFile) as exc:
                     skipped.append({"target": label, "category": "extension", "reason": str(exc)})
                     continue
                 scanned.append(label)
@@ -560,7 +574,7 @@ def _read_magic_4_and_id(path: Path) -> tuple[bytes, tuple[int, int]]:
     """Safely read first 4 bytes and (st_dev, st_ino) of a regular non-symlink file."""
     if path.is_symlink():
         raise AgentScanError(f"refusing symlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -572,6 +586,37 @@ def _read_magic_4_and_id(path: Path) -> tuple[bytes, tuple[int, int]]:
         if not stat.S_ISREG(st.st_mode):
             raise AgentScanError(f"not a regular file: {path}")
         return os.read(fd, 4), (st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+def _read_gguf_prefix_if_magic(path: Path, max_bytes: int) -> bytes | None:
+    """Open once with O_NOFOLLOW|O_NONBLOCK; return bounded prefix only if GGUF magic matches."""
+    if path.is_symlink():
+        raise AgentScanError(f"refusing symlink: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AgentScanError(f"refusing symlink: {path}") from exc
+        raise AgentScanError(f"cannot read {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AgentScanError(f"not a regular file: {path}")
+        magic = os.read(fd, 4)
+        if magic != _GGUF_MAGIC:
+            return None
+        chunks = [magic]
+        remaining = max_bytes - len(magic)
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
     finally:
         os.close(fd)
 
@@ -617,27 +662,30 @@ def _audit_ollama_blobs(
             skipped.append({"target": label, "category": "ollama", "reason": "symlink refused"})
             continue
         try:
-            magic, file_id = _read_magic_4_and_id(entry)
+            prefix = _read_gguf_prefix_if_magic(entry, _MAX_OLLAMA_SCAN_BYTES)
         except (AgentScanError, OSError) as exc:
             skipped.append({"target": label, "category": "ollama", "reason": str(exc)})
             continue
-        if magic != _GGUF_MAGIC:
+        if prefix is None:
             continue
-        if not _matches_file_id(entry, file_id):
-            skipped.append(
-                {"target": label, "category": "ollama", "reason": "file changed during scan"}
-            )
-            continue
+        tmp_path: Path | None = None
         try:
-            hits = scanner.scan_file(entry, _as_suffix=".gguf")
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix="hedgerow-ollama-", suffix=".gguf")
+            tmp_path = Path(tmp_name)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(tmp_fd, 0o600)
+                with os.fdopen(tmp_fd, "wb") as tf:
+                    tf.write(prefix)
+            except BaseException:
+                raise
+            hits = scanner.scan_file(tmp_path)
         except (OSError, ValueError) as exc:
             skipped.append({"target": label, "category": "ollama", "reason": str(exc)})
             continue
-        if not _matches_file_id(entry, file_id):
-            skipped.append(
-                {"target": label, "category": "ollama", "reason": "file changed during scan"}
-            )
-            continue
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
         scanned.append(label)
         for f in hits:
             evidence: dict[str, Any] = {}

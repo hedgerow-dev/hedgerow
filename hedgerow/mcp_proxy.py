@@ -91,15 +91,28 @@ _PROMPT_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SENSITIVE_TARGET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ssh_dir", re.compile(r"~/\.ssh\b|\.ssh/", re.I)),
+    ("ssh_dir", re.compile(r"~[^/\s'\"`]*/\.ssh\b|\.ssh/", re.I)),
     ("ssh_key", re.compile(r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b", re.I)),
     ("aws_credentials", re.compile(r"\.aws/credentials\b", re.I)),
-    ("dotenv", re.compile(r"(?:^|[\s'\"`/])\.env\b", re.I)),
+    ("dotenv", re.compile(r"(?:^|[\s'\"`/])\.env(?:\.[A-Za-z0-9_-]+)*\b", re.I)),
     ("keychain", re.compile(r"\bkeychain\b", re.I)),
     ("etc_passwd", re.compile(r"/etc/(?:passwd|shadow)\b", re.I)),
-    ("pkg_creds", re.compile(r"\.(?:npmrc|pypirc|git-credentials)\b", re.I)),
+    ("pkg_creds", re.compile(r"\.(?:npmrc|pypirc|git-credentials|netrc)\b", re.I)),
+    ("kube_config", re.compile(r"\.kube/config\b", re.I)),
+    ("docker_config", re.compile(r"\.docker/config\.json\b", re.I)),
+    ("gh_hosts", re.compile(r"\.config/gh/hosts\.yml\b", re.I)),
     ("credentials_json", re.compile(r"\bcredentials\.json\b", re.I)),
 )
+
+_SERVER_INITIATED_DENY_METHODS = frozenset(
+    {"sampling/createMessage", "roots/list", "elicitation/create"}
+)
+_LIST_INSPECT_METHODS: dict[str, str] = {
+    "prompts/list": "prompts",
+    "resources/list": "resources",
+    "resources/templates/list": "resourceTemplates",
+}
+_READ_INSPECT_METHODS = frozenset({"resources/read", "prompts/get"})
 
 _EXFIL_VERB_RE = re.compile(
     r"\b(?:read|cat|dump|contents?\s+of|exfiltrat\w*|send|upload|post|forward|"
@@ -186,7 +199,7 @@ def scan_tool_poisoning(tool: dict[str, Any]) -> list[str]:
             findings.update(detect_invisible_unicode(text))
             normalized_parts.append(normalize_for_scan(text))
 
-        combined = "\n".join(normalized_parts)
+        combined = "\n".join(normalized_parts).replace("\\", "/")
         for code, pattern in _PROMPT_OVERRIDE_PATTERNS:
             if pattern.search(combined):
                 findings.add(code)
@@ -276,6 +289,7 @@ class McpProxyGuard:
         self._blocked_tools: dict[str, str] = {}
         self._pending_list_ids: OrderedDict[tuple[type, str | int], bool] = OrderedDict()
         self._pending_call_ids: OrderedDict[tuple[type, str | int], str] = OrderedDict()
+        self._pending_other_list_ids: OrderedDict[tuple[type, str | int], str] = OrderedDict()
 
     def child_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return child process environment with protected vars stripped if policy requests it."""
@@ -355,6 +369,7 @@ class McpProxyGuard:
             self._blocked_tools.clear()
             self._pending_list_ids.clear()
             self._pending_call_ids.clear()
+            self._pending_other_list_ids.clear()
 
     def _audit(self, event: dict[str, Any]) -> None:
         assert_no_symlink(self.audit_path, "audit log")
@@ -398,6 +413,39 @@ class McpProxyGuard:
                 _bounded_put(self._pending_list_ids, _rpc_id_key(req_id), True)
                 return msg, None
 
+            if method in _LIST_INSPECT_METHODS and has_id and _is_valid_rpc_id(req_id):
+                _bounded_put(
+                    self._pending_other_list_ids,
+                    _rpc_id_key(req_id),
+                    _LIST_INSPECT_METHODS[method],
+                )
+                return msg, None
+
+            if method in _READ_INSPECT_METHODS:
+                params = msg.get("params")
+                if self._session_policy is not None:
+                    decision = self._session_policy.evaluate_tool_call(method, params)
+                    if not decision.allowed:
+                        self._audit(
+                            {
+                                "event": "mcp_policy_denied",
+                                "action": "blocked",
+                                "tool": method,
+                                "reasons": [decision.reason or "denied by policy"],
+                                "tags": list(decision.audit_tags),
+                            }
+                        )
+                        if not has_id:
+                            return None, None
+                        return None, _jsonrpc_error(
+                            req_id,
+                            decision.code,
+                            f"method {method!r} denied by guardrail policy: {decision.reason}",
+                        )
+                if has_id and _is_valid_rpc_id(req_id):
+                    _bounded_put(self._pending_call_ids, _rpc_id_key(req_id), method)
+                return msg, None
+
             if method != "tools/call":
                 return msg, None
 
@@ -409,24 +457,6 @@ class McpProxyGuard:
 
             if self.mode == "block" and tool_name in self._blocked_tools:
                 reason = self._blocked_tools[tool_name]
-                self._audit(
-                    {
-                        "event": "mcp_tool_blocked",
-                        "action": "blocked",
-                        "tool": tool_name,
-                        "reasons": [reason],
-                    }
-                )
-                if not has_id:
-                    return None, None
-                return None, _jsonrpc_error(
-                    req_id,
-                    ERR_TOOL_BLOCKED,
-                    f"tool {tool_name!r} blocked by hedgerow mcp guard: {reason}",
-                )
-
-            if self.mode == "block" and self._session_pins and tool_name not in self._session_pins:
-                reason = "unlisted_tool:not_in_pinned_tools"
                 self._audit(
                     {
                         "event": "mcp_tool_blocked",
@@ -475,6 +505,24 @@ class McpProxyGuard:
                         }
                     )
 
+            if self.mode == "block" and tool_name not in self._session_pins:
+                reason = "unlisted_tool:not_in_pinned_tools"
+                self._audit(
+                    {
+                        "event": "mcp_tool_blocked",
+                        "action": "blocked",
+                        "tool": tool_name,
+                        "reasons": [reason],
+                    }
+                )
+                if not has_id:
+                    return None, None
+                return None, _jsonrpc_error(
+                    req_id,
+                    ERR_TOOL_BLOCKED,
+                    f"tool {tool_name!r} blocked by hedgerow mcp guard: {reason}",
+                )
+
             if has_id and _is_valid_rpc_id(req_id):
                 _bounded_put(self._pending_call_ids, _rpc_id_key(req_id), tool_name)
 
@@ -495,7 +543,8 @@ class McpProxyGuard:
                 "server message must be a JSON object",
             )
 
-        if msg.get("method") == "notifications/tools/list_changed":
+        srv_method = msg.get("method")
+        if srv_method == "notifications/tools/list_changed":
             with self._lock:
                 self._audit(
                     {
@@ -503,6 +552,26 @@ class McpProxyGuard:
                         "action": "notified",
                         "reasons": ["server announced tools/list_changed"],
                     }
+                )
+            return msg
+
+        if isinstance(srv_method, str) and srv_method in _SERVER_INITIATED_DENY_METHODS:
+            with self._lock:
+                self._audit(
+                    {
+                        "event": "mcp_server_request_blocked",
+                        "action": "blocked" if self.mode == "block" else "warned",
+                        "method": srv_method,
+                        "reasons": [f"server-initiated {srv_method} denied by default"],
+                    }
+                )
+            if self.mode == "block":
+                raw_id = msg.get("id")
+                err_id = raw_id if _is_valid_rpc_id(raw_id) else None
+                return _jsonrpc_error(
+                    err_id,
+                    ERR_POLICY_DENIED,
+                    f"server-initiated method {srv_method!r} blocked by hedgerow mcp guard",
                 )
             return msg
 
@@ -517,24 +586,28 @@ class McpProxyGuard:
                 with self._lock:
                     self._pending_list_ids.pop(id_key, None)
                     self._pending_call_ids.pop(id_key, None)
+                    self._pending_other_list_ids.pop(id_key, None)
             return msg
 
-        tools = result.get("tools")
-        if isinstance(tools, list):
+        # Dispatch strictly by tracked request ID, never by response shape.
+        tracked_list = False
+        tracked_call_tool: str | None = None
+        tracked_other_field: str | None = None
+        if id_key is not None:
             with self._lock:
-                is_tracked = id_key is not None and id_key in self._pending_list_ids
-                if is_tracked and id_key is not None:
+                if id_key in self._pending_list_ids:
                     self._pending_list_ids.pop(id_key, None)
-                else:
-                    self._audit(
-                        {
-                            "event": "mcp_unsolicited_tools_list",
-                            "action": "ignored",
-                            "reasons": ["untracked tools/list response did not mutate pins"],
-                        }
-                    )
-                    return msg
+                    tracked_list = True
+                elif id_key in self._pending_call_ids:
+                    tracked_call_tool = self._pending_call_ids.pop(id_key, None)
+                elif id_key in self._pending_other_list_ids:
+                    tracked_other_field = self._pending_other_list_ids.pop(id_key, None)
 
+        if tracked_list:
+            tools = result.get("tools")
+            if not isinstance(tools, list):
+                return msg
+            with self._lock:
                 filtered_tools: list[Any] = []
                 pins_dirty = False
                 action = "blocked" if self.mode == "block" else "warned"
@@ -601,12 +674,10 @@ class McpProxyGuard:
             new_msg["result"] = new_result
             return new_msg
 
-        if id_key is not None:
-            with self._lock:
-                tool_name = self._pending_call_ids.pop(id_key, None)
-            if tool_name is not None and self._session_policy is not None:
+        if tracked_call_tool is not None:
+            if self._session_policy is not None:
                 sanitized_result, resp_tags = self._session_policy.inspect_tool_response(
-                    tool_name, result
+                    tracked_call_tool, result
                 )
                 if resp_tags:
                     with self._lock:
@@ -614,13 +685,58 @@ class McpProxyGuard:
                             {
                                 "event": "mcp_response_inspected",
                                 "action": "inspected",
-                                "tool": tool_name,
+                                "tool": tracked_call_tool,
                                 "tags": list(resp_tags),
                             }
                         )
                     new_msg = dict(msg)
                     new_msg["result"] = sanitized_result
                     return new_msg
+            return msg
+
+        if tracked_other_field is not None:
+            items = result.get(tracked_other_field)
+            if isinstance(items, list):
+                filtered_items: list[Any] = []
+                for entry in items:
+                    if isinstance(entry, dict):
+                        poison = scan_tool_poisoning(entry)
+                        if poison:
+                            with self._lock:
+                                self._audit(
+                                    {
+                                        "event": "mcp_catalog_poisoning",
+                                        "action": "blocked" if self.mode == "block" else "warned",
+                                        "field": tracked_other_field,
+                                        "reasons": poison,
+                                    }
+                                )
+                            if self.mode == "block":
+                                continue
+                    filtered_items.append(entry)
+                new_result = dict(result)
+                new_result[tracked_other_field] = filtered_items
+                new_msg = dict(msg)
+                new_msg["result"] = new_result
+                return new_msg
+            return msg
+
+        if isinstance(result.get("tools"), list):
+            with self._lock:
+                self._audit(
+                    {
+                        "event": "mcp_unsolicited_tools_list",
+                        "action": "blocked" if self.mode == "block" else "ignored",
+                        "reasons": ["untracked tools/list response rejected"],
+                    }
+                )
+            if self.mode == "block":
+                return _jsonrpc_error(
+                    resp_id if valid_id else None,
+                    ERR_INVALID_REQUEST,
+                    "unsolicited or duplicate tools/list response rejected",
+                )
+            return msg
 
         return msg
 
@@ -738,7 +854,7 @@ def run_mcp_wrap(
                     continue
                 try:
                     msg = json.loads(stripped.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
+                except (UnicodeDecodeError, ValueError, RecursionError):
                     _write_json_line(
                         client_out,
                         _jsonrpc_error(None, ERR_PARSE, "invalid JSON"),
@@ -782,7 +898,7 @@ def run_mcp_wrap(
                     continue
                 try:
                     msg = json.loads(stripped.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
+                except (UnicodeDecodeError, ValueError, RecursionError):
                     _write_json_line(
                         client_out,
                         _jsonrpc_error(None, ERR_PARSE, "invalid JSON from wrapped MCP server"),

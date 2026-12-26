@@ -70,6 +70,7 @@ _DEFAULT_SECRET_ENV_VARS = frozenset(
 _BLOCKED_EXACT_HOSTS = frozenset(
     {
         "localhost",
+        "metadata",
         "metadata.goog",
         "metadata.google.internal",
         "localtest.me",
@@ -151,13 +152,22 @@ _PROMPT_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _SENSITIVE_TARGET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ssh_dir", re.compile(r"(?:^|[\s'\"`/\\])~/\.ssh(?:$|[/\\])|\.ssh[/\\]", re.I)),
+    (
+        "ssh_dir",
+        re.compile(r"(?:^|[\s'\"`/\\])~[^/\s'\"`]*[/\\]\.ssh(?:$|[/\\])|\.ssh(?:$|[/\\])", re.I),
+    ),
     ("ssh_key", re.compile(r"\bid_(?:rsa|ed25519|ecdsa|dsa)\b", re.I)),
     ("aws_credentials", re.compile(r"\.aws[/\\]credentials\b", re.I)),
-    ("dotenv", re.compile(r"(?:^|[\s'\"`/\\])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s'\"`/\\:])", re.I)),
+    (
+        "dotenv",
+        re.compile(r"(?:^|[\s'\"`/\\])\.env(?:\.[A-Za-z0-9_-]+)*(?=$|[\s'\"`/\\:])", re.I),
+    ),
     ("keychain", re.compile(r"\bkeychain\b", re.I)),
     ("etc_shadow", re.compile(r"/etc/(?:passwd|shadow)\b", re.I)),
-    ("pkg_creds", re.compile(r"\.(?:npmrc|pypirc|git-credentials)\b", re.I)),
+    ("pkg_creds", re.compile(r"\.(?:npmrc|pypirc|git-credentials|netrc)\b", re.I)),
+    ("kube_config", re.compile(r"\.kube[/\\]config\b", re.I)),
+    ("docker_config", re.compile(r"\.docker[/\\]config\.json\b", re.I)),
+    ("gh_hosts", re.compile(r"\.config[/\\]gh[/\\]hosts\.yml\b", re.I)),
     ("credentials_json", re.compile(r"\bcredentials\.json\b", re.I)),
 )
 
@@ -170,18 +180,53 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    (
-        "private_key",
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-        ),
-    ),
-    ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
 )
 
-_URL_RE = re.compile(r"(?:https?|ftp|file|gopher|dict)://[^\s'\"<>]+", re.I)
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_MAX_PEM_BODY_SPAN = 65536
+
+
+def _contains_private_key(text: str) -> bool:
+    return "PRIVATE KEY-----" in text and _PRIVATE_KEY_BEGIN_RE.search(text) is not None
+
+
+def _redact_private_keys(text: str) -> tuple[str, bool]:
+    """Linear-time private key redaction with no quadratic backtracking."""
+    if "PRIVATE KEY-----" not in text:
+        return text, False
+    out_parts: list[str] = []
+    pos = 0
+    found = False
+    n = len(text)
+    next_end: re.Match[str] | None = None
+    end_exhausted = False
+    while pos < n:
+        m_begin = _PRIVATE_KEY_BEGIN_RE.search(text, pos)
+        if m_begin is None:
+            out_parts.append(text[pos:])
+            break
+        found = True
+        out_parts.append(text[pos : m_begin.start()])
+        if not end_exhausted and (next_end is None or next_end.start() < m_begin.end()):
+            next_end = _PRIVATE_KEY_END_RE.search(text, m_begin.end())
+            if next_end is None:
+                end_exhausted = True
+        if next_end is not None and next_end.end() <= m_begin.end() + _MAX_PEM_BODY_SPAN:
+            out_parts.append("[REDACTED:private_key]")
+            pos = next_end.end()
+        else:
+            out_parts.append("[REDACTED:private_key_header]")
+            pos = m_begin.end()
+    return "".join(out_parts), found
+
+
+_URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.I)
 _HTTP_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
+_HOST_ARG_KEYS = frozenset({"host", "hostname", "url", "uri", "endpoint", "target", "server", "ip"})
 _PATH_TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:$|[/\\])")
+_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_PREFIX = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 _PINFOLD_TOP_KEYS = frozenset(
     {
@@ -233,23 +278,35 @@ _LEGACY_SPEC_KEYS = frozenset(
 
 
 def assert_no_symlink(path: Path, label: str, *, boundary: Path | None = None) -> None:
-    """Refuse NUL bytes, leaf symlinks, and ancestor symlinks under `boundary`."""
+    """Refuse NUL bytes, leaf symlinks, and ancestor symlinks."""
     raw = str(path)
     if "\x00" in raw:
         raise ConfigError(f"invalid {label}: contains NUL byte")
     if path.is_symlink():
         raise ConfigError(f"refusing symlink {label}: {path}")
-    state_root = boundary if boundary is not None else config.state_dir()
     abs_path = Path(os.path.abspath(os.path.expanduser(raw)))
-    abs_root = Path(os.path.abspath(os.path.expanduser(str(state_root))))
-    try:
-        abs_path.relative_to(abs_root)
-    except ValueError:
-        return
+    if boundary is not None:
+        abs_root = Path(os.path.abspath(os.path.expanduser(str(boundary))))
+        try:
+            abs_path.relative_to(abs_root)
+            stop_at: Path | None = abs_root
+        except ValueError:
+            stop_at = None
+    else:
+        state_root = Path(os.path.abspath(os.path.expanduser(str(config.state_dir()))))
+        try:
+            abs_path.relative_to(state_root)
+            stop_at = state_root
+        except ValueError:
+            stop_at = None
+
+    mac_aliases = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})  # noqa: S108
     for candidate in (abs_path, *abs_path.parents):
+        if candidate in mac_aliases and stop_at is None:
+            continue
         if candidate.is_symlink():
             raise ConfigError(f"refusing symlink {label} ancestor: {candidate}")
-        if candidate == abs_root:
+        if stop_at is not None and candidate == stop_at:
             break
 
 
@@ -411,21 +468,31 @@ class GuardrailPolicy:
         return default_mode
 
     def match_tool_rule(self, tool_name: str) -> ToolRule | None:
-        for rule in self.tools:
-            if rule.name == tool_name:
-                return rule
-        for rule in self.tools:
-            if any(ch in rule.name for ch in "*?[") and fnmatch.fnmatchcase(tool_name, rule.name):
-                return rule
+        precedence = {"deny": 0, "ask": 1, "contain": 2, "audit": 3, "allow": 4}
+        exact = [rule for rule in self.tools if rule.name == tool_name]
+        if exact:
+            return min(exact, key=lambda r: precedence.get(r.enforced_action or r.action, 9))
+        globs = [
+            rule
+            for rule in self.tools
+            if any(ch in rule.name for ch in "*?[") and fnmatch.fnmatchcase(tool_name, rule.name)
+        ]
+        if globs:
+            return min(globs, key=lambda r: precedence.get(r.enforced_action or r.action, 9))
         return None
 
     def match_server_rule(self, server_name: str) -> McpServerRule | None:
-        for rule in self.mcp_servers:
-            if rule.name == server_name:
-                return rule
-        for rule in self.mcp_servers:
-            if any(ch in rule.name for ch in "*?[") and fnmatch.fnmatchcase(server_name, rule.name):
-                return rule
+        precedence = {"deny": 0, "ask": 1, "audit": 2, "allow": 3}
+        exact = [rule for rule in self.mcp_servers if rule.name == server_name]
+        if exact:
+            return min(exact, key=lambda r: precedence.get(r.action, 9))
+        globs = [
+            rule
+            for rule in self.mcp_servers
+            if any(ch in rule.name for ch in "*?[") and fnmatch.fnmatchcase(server_name, rule.name)
+        ]
+        if globs:
+            return min(globs, key=lambda r: precedence.get(r.action, 9))
         return None
 
     def is_tool_allowed(self, server_name: str, tool_name: str) -> tuple[bool, str | None]:
@@ -686,7 +753,7 @@ def _split_flow_list(inner: str) -> list[str]:
     return parts
 
 
-def _parse_yaml_scalar(raw: str) -> Any:
+def _parse_yaml_scalar(raw: str, *, depth: int = 0) -> Any:
     text = raw.strip()
     if not text or text in ("null", "Null", "NULL", "~"):
         return None
@@ -705,10 +772,12 @@ def _parse_yaml_scalar(raw: str) -> Any:
             raise ValueError(f"invalid single-quoted scalar: {text!r}")
         return text[1:-1].replace("''", "'")
     if text.startswith("[") and text.endswith("]"):
+        if depth >= _MAX_YAML_DEPTH:
+            raise ValueError("YAML flow list exceeds maximum nesting depth")
         inner = text[1:-1].strip()
         if not inner:
             return []
-        return [_parse_yaml_scalar(part) for part in _split_flow_list(inner)]
+        return [_parse_yaml_scalar(part, depth=depth + 1) for part in _split_flow_list(inner)]
     if re.fullmatch(r"-?[0-9]+", text):
         return int(text, 10)
     return text
@@ -1360,7 +1429,7 @@ def load_guardrail_policy(path: Path | None) -> GuardrailPolicy | None:
     try:
         text = raw_bytes.decode("utf-8")
         data = _load_policy_mapping(target, text)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise ConfigError(f"invalid mcp guardrail policy {target}: {exc}") from exc
 
     if data.get("schema") == PINFOLD_API_VERSION:
@@ -1398,8 +1467,36 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
         return None
 
 
+def _normalize_host_idna(host: str) -> str:
+    cleaned = host.strip().strip("[]")
+    cleaned = cleaned.replace("\u3002", ".").replace("\uff0e", ".").replace("\uff61", ".")
+    if not cleaned:
+        return ""
+    if not cleaned.isascii():
+        try:
+            cleaned = cleaned.encode("idna").decode("ascii")
+        except UnicodeError:
+            return ""
+    return cleaned.lower().rstrip(".")
+
+
+def _is_blocked_ip_obj(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_blocked_ip_obj(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_blocked_ip_obj(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            for part in ip_obj.teredo:
+                if _is_blocked_ip_obj(part):
+                    return True
+        if ip_obj in _NAT64_PREFIX or ip_obj in _NAT64_LOCAL_PREFIX:
+            return True
+    return not ip_obj.is_global
+
+
 def _is_private_or_metadata_host(host: str) -> bool:
-    norm = host.strip().lower().rstrip(".")
+    norm = _normalize_host_idna(host)
     if not norm:
         return True
     if norm in _BLOCKED_EXACT_HOSTS:
@@ -1408,14 +1505,14 @@ def _is_private_or_metadata_host(host: str) -> bool:
         return True
     ip_obj = _parse_ip_literal(norm)
     if ip_obj is not None:
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            ip_obj = ip_obj.ipv4_mapped
-        return not ip_obj.is_global
+        return _is_blocked_ip_obj(ip_obj)
     return False
 
 
 def _host_in_allowlist(host: str, allowlist: frozenset[str]) -> bool:
-    norm = host.strip().lower().rstrip(".")
+    norm = _normalize_host_idna(host)
+    if not norm:
+        return False
     if norm in allowlist:
         return True
     for entry in allowlist:
@@ -1431,17 +1528,23 @@ def _check_url_against_policy(
     policy: GuardrailPolicy,
 ) -> tuple[bool, str | None, str | None]:
     cleaned = raw_url.rstrip("),.;")
+    if "\\" in cleaned:
+        return False, "URL contains backslash authority ambiguity", "ssrf:backslash_url"
     try:
         parsed = urllib.parse.urlparse(cleaned)
         host = parsed.hostname
     except ValueError:
         return False, "invalid URL syntax", "ssrf:invalid_url"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "URL must not contain embedded credentials", "ssrf:embedded_credentials"
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         return False, f"disallowed URL scheme {scheme!r}", "ssrf:disallowed_scheme"
     if not host:
         return False, "URL missing hostname", "ssrf:missing_host"
-    norm_host = host.lower().rstrip(".")
+    norm_host = _normalize_host_idna(host)
+    if not norm_host:
+        return False, "invalid URL hostname", "ssrf:invalid_host"
     if policy.deny_private_and_metadata_ips and _is_private_or_metadata_host(norm_host):
         return (
             False,
@@ -1483,6 +1586,7 @@ def _collect_arg_strings(
                     if len(out) >= max_strings:
                         truncated = True
                         return
+                    out.append((None, k))
                     walk(v, k, depth + 1)
                 else:
                     walk(v, None, depth + 1)
@@ -1497,7 +1601,8 @@ def _collect_arg_strings(
 
 
 def _is_sensitive_path(text: str) -> str | None:
-    norm = text.replace("\\", "/")
+    decoded = urllib.parse.unquote(text)
+    norm = decoded.replace("\\", "/")
     for label, pattern in _SENSITIVE_PATH_PATTERNS:
         if pattern.search(norm):
             return label
@@ -1505,11 +1610,13 @@ def _is_sensitive_path(text: str) -> str | None:
 
 
 def _normalize_candidate_path(raw: str) -> Path:
-    expanded = os.path.expanduser(raw)
-    return Path(os.path.normpath(os.path.abspath(expanded)))
+    expanded = os.path.expanduser(raw.strip())
+    return Path(os.path.realpath(os.path.abspath(expanded)))
 
 
 def _is_within_allowed_paths(raw: str, allowed_paths: tuple[str, ...]) -> bool:
+    if any(ord(ch) < 0x20 for ch in raw):
+        return False
     candidate = _normalize_candidate_path(raw)
     for base in allowed_paths:
         base_path = _normalize_candidate_path(base)
@@ -1522,13 +1629,16 @@ def _is_within_allowed_paths(raw: str, allowed_paths: tuple[str, ...]) -> bool:
 
 
 def _looks_like_path_value(key_name: str | None, text: str) -> bool:
-    if "\n" in text or len(text) > 4096:
+    cleaned = text.strip()
+    if len(cleaned) > 4096:
         return False
-    if text.startswith(("http://", "https://")):
+    if cleaned.lower().startswith(("http://", "https://")):
         return False
     if key_name is not None and key_name.lower() in _PATH_ARG_KEYS:
         return True
-    if text.startswith(("/", "~/", "./", "../")) or (len(text) > 2 and text[1:3] == ":\\"):
+    if cleaned.startswith(("/", "~", "./", "../")) or (
+        len(cleaned) > 2 and cleaned[1:3] in (":\\", ":/")
+    ):
         return True
     return False
 
@@ -1632,6 +1742,8 @@ class SessionPolicyState:
             for label, pattern in _SECRET_VALUE_PATTERNS:
                 if pattern.search(text):
                     tags.append(f"secret_leak:pattern:{label}")
+            if _contains_private_key(text):
+                tags.append("secret_leak:pattern:private_key")
 
         if tags:
             return self._deny_or_audit(
@@ -1668,6 +1780,9 @@ class SessionPolicyState:
                     if pattern.search(out):
                         tags.append(f"response_secret_redacted:pattern:{label}")
                         out = pattern.sub(f"[REDACTED:{label}]", out)
+                out, had_pem = _redact_private_keys(out)
+                if had_pem:
+                    tags.append("response_secret_redacted:pattern:private_key")
             if cfg.scan_injection:
                 hits = scan_text_injection(text)
                 if hits:
@@ -1683,11 +1798,15 @@ class SessionPolicyState:
             nodes_seen += 1
             if depth > _MAX_RESP_SCAN_DEPTH or nodes_seen > _MAX_RESP_SCAN_NODES:
                 truncated = True
-                return node
+                return "[REDACTED:response_truncated]" if cfg.redact_secrets else node
             if isinstance(node, str):
                 return redact_string(node)
             if isinstance(node, dict):
-                return {k: walk(v, depth + 1) for k, v in node.items()}
+                out_dict: dict[Any, Any] = {}
+                for k, v in node.items():
+                    new_k = redact_string(k) if isinstance(k, str) else k
+                    out_dict[new_k] = walk(v, depth + 1)
+                return out_dict
             if isinstance(node, list):
                 return [walk(item, depth + 1) for item in node]
             return node
@@ -1884,30 +2003,28 @@ class SessionPolicyState:
             tags.append("argument_scan:truncated")
             return self._deny_or_audit("argument scan exceeded depth or string limit", tags)
 
-        if isinstance(args_obj, dict):
+        if self._compiled_arg_rules:
             for arg_rule, compiled_re in self._compiled_arg_rules:
                 if not _match_pattern(arg_rule.tool, tool_name):
                     continue
-                if arg_rule.arg not in args_obj:
-                    continue
-                val = args_obj[arg_rule.arg]
-                if not isinstance(val, str):
-                    continue
-                violated = False
-                if arg_rule.max_length is not None and len(val) > arg_rule.max_length:
-                    violated = True
-                if compiled_re is not None and compiled_re.search(val):
-                    violated = True
-                if violated:
-                    reason = (
-                        arg_rule.reason
-                        or f"argument {arg_rule.arg!r} violated policy rule for {tool_name!r}"
-                    )
-                    tag = f"argument_rule:{arg_rule.arg}"
-                    if arg_rule.action == "audit":
-                        tags.append(tag)
-                    else:
-                        return self._deny_or_audit(reason, [*tags, tag], action=arg_rule.action)
+                for k_name, val in arg_items:
+                    if k_name != arg_rule.arg:
+                        continue
+                    violated = False
+                    if arg_rule.max_length is not None and len(val) > arg_rule.max_length:
+                        violated = True
+                    if compiled_re is not None and compiled_re.search(val):
+                        violated = True
+                    if violated:
+                        reason = (
+                            arg_rule.reason
+                            or f"argument {arg_rule.arg!r} violated policy rule for {tool_name!r}"
+                        )
+                        tag = f"argument_rule:{arg_rule.arg}"
+                        if arg_rule.action == "audit":
+                            tags.append(tag)
+                        else:
+                            return self._deny_or_audit(reason, [*tags, tag], action=arg_rule.action)
 
         touched_sensitive = False
         check_paths = self.policy.deny_sensitive_paths or contain_tool
@@ -1923,7 +2040,22 @@ class SessionPolicyState:
                         reason or "URL blocked by egress policy",
                         [*tags, tag or "egress:denied"],
                     )
-            if _PATH_TRAVERSAL_RE.search(text):
+            if (
+                key_name is not None
+                and key_name.lower() in _HOST_ARG_KEYS
+                and "://" not in text
+                and self.policy.deny_private_and_metadata_ips
+            ):
+                bare_host = text.strip().split(":", 1)[0] if text.count(":") == 1 else text.strip()
+                if _parse_ip_literal(bare_host) is not None and _is_private_or_metadata_host(
+                    bare_host
+                ):
+                    return self._deny_or_audit(
+                        f"blocked private/metadata IP argument {bare_host!r}",
+                        [*tags, "ssrf:private_or_metadata_host"],
+                    )
+            decoded_text = urllib.parse.unquote(text)
+            if _PATH_TRAVERSAL_RE.search(text) or _PATH_TRAVERSAL_RE.search(decoded_text):
                 return self._deny_or_audit(
                     "path traversal sequence '..' is not allowed",
                     [*tags, "path:traversal"],
@@ -1958,11 +2090,22 @@ class SessionPolicyState:
 
         # 3. Dynamic Lethal Trifecta check + state update + rate limits under lock.
         with self._lock:
-            if touched_sensitive:
+            effective_sensitive = (
+                self.sensitive_accessed or touched_sensitive or bool(caps & READ_SENSITIVE_CAPS)
+            )
+            if effective_sensitive:
                 self.sensitive_accessed = True
 
-            blocks_trifecta = (matched_rule is not None and matched_rule.block_on_trifecta) or bool(
-                caps & TRIFECTA_BLOCK_CAPS
+            is_explicit_read_only = (
+                matched_rule is not None
+                and matched_rule.tier == "read_only"
+                and not matched_rule.block_on_trifecta
+                and not (caps & TRIFECTA_BLOCK_CAPS)
+            )
+            blocks_trifecta = (
+                (matched_rule is not None and matched_rule.block_on_trifecta)
+                or bool(caps & TRIFECTA_BLOCK_CAPS)
+                or (matched_rule is None and not is_explicit_read_only)
             )
             if (
                 self.policy.trifecta_guard.enabled

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
 import inspect
 import ipaddress
 import json
 import re
+import secrets
 import socket
+import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,10 +32,18 @@ from hedgerow.mcp_proxy import (
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_SSE_EVENT_BYTES = 1024 * 1024
 CONCURRENCY_LIMIT = 16
+SSE_CONCURRENCY_LIMIT = 8
+MAX_SSE_LIFETIME_SECONDS = 3600.0
 MAX_REGISTERED_ENDPOINTS = 256
 UPSTREAM_TIMEOUT_SECONDS = 30.0
 SSE_TIMEOUT_SECONDS = 300.0
 CLIENT_TIMEOUT_SECONDS = 30.0
+
+_NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_PREFIX = ipaddress.IPv6Network("64:ff9b:1::/48")
+_CHUNK_SIZE_RE = re.compile(rb"^[0-9A-Fa-f]{1,16}$")
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]{1,12}$")
+_HEADER_UNSAFE_RE = re.compile(r"[\r\n\x00]")
 
 _ERR_UPSTREAM = -32000
 
@@ -111,19 +123,99 @@ def _format_url_host(host: str) -> str:
 
 
 def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        if _is_blocked_ip(addr.ipv4_mapped):
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_blocked_ip(addr.ipv4_mapped):
             return True
-    if str(addr) == "169.254.169.254":
-        return True
-    return (
-        addr.is_loopback
-        or addr.is_private
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_unspecified
-        or addr.is_reserved
-    )
+        if addr.sixtofour is not None and _is_blocked_ip(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            for part in addr.teredo:
+                if _is_blocked_ip(part):
+                    return True
+        if addr in _NAT64_PREFIX or addr in _NAT64_LOCAL_PREFIX:
+            return True
+    return not addr.is_global
+
+
+def _resolve_verified_ip(
+    parsed: urllib.parse.ParseResult, *, allow_private: bool
+) -> tuple[str, int]:
+    """Resolve and verify an upstream IP once for pinned connection."""
+    raw_host = parsed.hostname or ""
+    host_norm = raw_host.lower().rstrip(".")
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+
+    try:
+        literal_ip = ipaddress.ip_address(host_norm)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not allow_private and _is_blocked_ip(literal_ip):
+            raise ValueError("upstream MCP IP address is not allowed")
+        return literal_ip.compressed, port
+
+    try:
+        infos = socket.getaddrinfo(host_norm, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("failed to resolve upstream MCP hostname") from exc
+    if not infos:
+        raise ValueError("upstream MCP hostname resolved to no addresses")
+
+    verified_ip: str | None = None
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = sockaddr[0]
+        try:
+            resolved = ipaddress.ip_address(ip_text)
+        except ValueError as exc:
+            raise ValueError("upstream MCP hostname resolved to an invalid address") from exc
+        if not allow_private and _is_blocked_ip(resolved):
+            raise ValueError("upstream MCP hostname resolved to a disallowed IP address")
+        if verified_ip is None:
+            verified_ip = resolved.compressed
+    if verified_ip is None:
+        raise ValueError("upstream MCP hostname resolved to no addresses")
+    return verified_ip, port
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self, host: str, port: int | None = None, *, pinned_ip: str, timeout: float = 30.0
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port=port, timeout=timeout)
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ip: str,
+        timeout: float = 30.0,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(host, port=port, timeout=timeout, context=context)
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+def _sanitize_header_value(value: str) -> str | None:
+    if _HEADER_UNSAFE_RE.search(value):
+        return None
+    if not value.isascii():
+        return None
+    return value
 
 
 def validate_upstream_mcp_url(url: str, *, allow_private: bool = False) -> urllib.parse.ParseResult:
@@ -146,8 +238,7 @@ def validate_upstream_mcp_url(url: str, *, allow_private: bool = False) -> urlli
     if not raw_host:
         raise ValueError("upstream MCP URL must include a valid hostname")
 
-    # Validate explicit port range if provided.
-    port = parsed.port
+    _ = parsed.port
 
     if allow_private:
         return parsed
@@ -161,36 +252,7 @@ def validate_upstream_mcp_url(url: str, *, allow_private: bool = False) -> urlli
         if host_norm.endswith(suffix):
             raise ValueError(f"upstream MCP hostname suffix is not allowed: {suffix}")
 
-    try:
-        literal_ip = ipaddress.ip_address(host_norm)
-    except ValueError:
-        literal_ip = None
-
-    if literal_ip is not None:
-        if _is_blocked_ip(literal_ip):
-            raise ValueError("upstream MCP IP address is not allowed")
-        return parsed
-
-    lookup_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(host_norm, lookup_port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError("failed to resolve upstream MCP hostname") from exc
-    if not infos:
-        raise ValueError("upstream MCP hostname resolved to no addresses")
-
-    for info in infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        ip_text = sockaddr[0]
-        try:
-            resolved = ipaddress.ip_address(ip_text)
-        except ValueError as exc:
-            raise ValueError("upstream MCP hostname resolved to an invalid address") from exc
-        if _is_blocked_ip(resolved):
-            raise ValueError("upstream MCP hostname resolved to a disallowed IP address")
-
+    _resolve_verified_ip(parsed, allow_private=False)
     return parsed
 
 
@@ -298,7 +360,7 @@ def _iter_sse_events(stream: BinaryIO, max_event_bytes: int) -> Any:
             field_name, field_value = line, ""
 
         if field_name == "event":
-            current.event = field_value
+            current.event = field_value if field_value else None
         elif field_name == "data":
             current.data_lines.append(field_value)
         elif field_name == "id":
@@ -329,15 +391,12 @@ def _read_chunked_body(stream: BinaryIO, max_bytes: int) -> tuple[bytes | None, 
     total = 0
     while True:
         size_line = stream.readline(4096)
-        if not size_line:
+        if not size_line or not size_line.endswith(b"\n"):
             return None, 400
         size_text = size_line.split(b";", 1)[0].strip()
-        try:
-            chunk_size = int(size_text, 16)
-        except ValueError:
+        if not _CHUNK_SIZE_RE.fullmatch(size_text):
             return None, 400
-        if chunk_size < 0:
-            return None, 400
+        chunk_size = int(size_text, 16)
         if chunk_size == 0:
             # Drain trailing headers until empty line.
             for _ in range(100):
@@ -438,6 +497,7 @@ class McpHttpProxyState:
         self.guard = guard
         self.allow_private_upstream = allow_private_upstream
         self.concurrency = threading.BoundedSemaphore(CONCURRENCY_LIMIT)
+        self.sse_concurrency = threading.BoundedSemaphore(SSE_CONCURRENCY_LIMIT)
         self.listen_url = ""
         self._endpoints_lock = threading.Lock()
         self._messages_endpoints: OrderedDict[str, str] = OrderedDict()
@@ -458,25 +518,32 @@ class McpHttpProxyState:
             return None
 
         clean_upstream = urllib.parse.urlunparse(parsed)
-        query_key = parsed.query
+        token = secrets.token_urlsafe(16)
+        token_query = f"hedgerow_ep={token}"
+        local_query = f"{parsed.query}&{token_query}" if parsed.query else token_query
         with self._endpoints_lock:
-            self._messages_endpoints[query_key] = clean_upstream
-            self._messages_endpoints.move_to_end(query_key)
+            self._messages_endpoints[token] = clean_upstream
+            self._messages_endpoints.move_to_end(token)
             while len(self._messages_endpoints) > MAX_REGISTERED_ENDPOINTS:
                 self._messages_endpoints.popitem(last=False)
-
-        if query_key:
-            return f"/messages?{query_key}"
-        return "/messages"
+        return f"/messages?{local_query}"
 
     def resolve_messages_endpoint(self, client_query: str) -> str:
-        with self._endpoints_lock:
-            mapped = self._messages_endpoints.get(client_query)
-        if mapped is not None:
-            return mapped
+        params = urllib.parse.parse_qsl(client_query, keep_blank_values=True)
+        token: str | None = None
+        for k, v in params:
+            if k == "hedgerow_ep":
+                token = v
+                break
+        if token is not None:
+            with self._endpoints_lock:
+                mapped = self._messages_endpoints.get(token)
+            if mapped is not None:
+                return mapped
         base = f"{self.upstream_origin}/messages"
-        if client_query:
-            return f"{base}?{client_query}"
+        clean_params = [(k, v) for k, v in params if k != "hedgerow_ep"]
+        if clean_params:
+            return f"{base}?{urllib.parse.urlencode(clean_params)}"
         return base
 
     def resolve_mcp_target(self, path: str, client_query: str) -> str:
@@ -574,12 +641,23 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+    def _validate_origin_header(self) -> bool:
+        origins = self.headers.get_all("Origin") or []
+        if not origins:
+            return True
+        if len(origins) > 1:
+            return False
+        origin = origins[0].strip().lower()
+        return origin == f"http://{self.server.bound_host_header}"
+
     def _build_upstream_headers(self, *, has_body: bool) -> dict[str, str]:
         out: dict[str, str] = {}
         for name in _FORWARD_REQUEST_HEADERS:
             value = self.headers.get(name)
             if value is not None:
-                out[name] = value
+                clean = _sanitize_header_value(value)
+                if clean is not None:
+                    out[name] = clean
         if has_body and "Content-Type" not in out:
             out["Content-Type"] = "application/json"
         return out
@@ -591,7 +669,9 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         for name in _FORWARD_RESPONSE_HEADERS:
             value = upstream_headers.get(name)
             if value is not None:
-                out.append((name, value))
+                clean = _sanitize_header_value(str(value))
+                if clean is not None:
+                    out.append((name, clean))
         return out
 
     def _check_policy_target(self, req_id: Any) -> bool:
@@ -625,10 +705,10 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         if len(cl_headers) > 1:
             return None, 400, "multiple Content-Length headers are not allowed"
         if te_headers:
-            joined = ",".join(te_headers).lower()
+            tokens = [t.strip().lower() for h in te_headers for t in h.split(",") if t.strip()]
             if cl_headers:
                 return None, 400, "conflicting Transfer-Encoding and Content-Length headers"
-            if "chunked" not in joined:
+            if tokens != ["chunked"]:
                 return None, 400, "unsupported Transfer-Encoding"
             body, err_status = _read_chunked_body(self.rfile, MAX_HTTP_BODY_BYTES)
             if err_status == 413:
@@ -640,12 +720,10 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         if not cl_headers:
             return b"", None, None
 
-        try:
-            length = int(cl_headers[0].strip())
-        except ValueError:
+        raw_cl = cl_headers[0].strip()
+        if not _CONTENT_LENGTH_RE.fullmatch(raw_cl):
             return None, 400, "invalid Content-Length header"
-        if length < 0:
-            return None, 400, "negative Content-Length header"
+        length = int(raw_cl, 10)
         if length > MAX_HTTP_BODY_BYTES:
             return None, 413, f"request body exceeds {MAX_HTTP_BODY_BYTES} bytes"
 
@@ -661,22 +739,51 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         headers: dict[str, str],
         body: bytes | None,
         timeout: float,
-    ) -> tuple[Any | None, int | None]:
-        opener = _build_no_redirect_opener()
-        req = urllib.request.Request(target_url, data=body, headers=headers, method=method)  # noqa: S310
+    ) -> tuple[Any | None, int | None, http.client.HTTPConnection | None]:
+        state = self.server.proxy_state
         try:
-            resp = opener.open(req, timeout=timeout)  # noqa: S310
-            return resp, int(getattr(resp, "status", 200))
-        except urllib.error.HTTPError as exc:
-            code = int(exc.code)
+            parsed = validate_upstream_mcp_url(
+                target_url, allow_private=state.allow_private_upstream
+            )
+            pinned_ip, port = _resolve_verified_ip(
+                parsed, allow_private=state.allow_private_upstream
+            )
+        except ValueError as exc:
+            self._send_jsonrpc_error(403, None, ERR_POLICY_DENIED, str(exc))
+            return None, None, None
+
+        host = parsed.hostname or ""
+        req_path = parsed.path or "/"
+        if parsed.query:
+            req_path = f"{req_path}?{parsed.query}"
+
+        conn: http.client.HTTPConnection
+        if parsed.scheme == "https":
+            conn = _PinnedHTTPSConnection(
+                host,
+                port=port,
+                pinned_ip=pinned_ip,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = _PinnedHTTPConnection(host, port=port, pinned_ip=pinned_ip, timeout=timeout)
+
+        send_headers = dict(headers)
+        send_headers.setdefault("Host", parsed.netloc)
+        try:
+            conn.request(method, req_path, body=body, headers=send_headers)
+            resp = conn.getresponse()
+            code = int(resp.status)
             if 300 <= code < 400:
-                exc.close()
+                conn.close()
                 self._send_jsonrpc_error(502, None, _ERR_UPSTREAM, "upstream redirect rejected")
-                return None, None
-            return exc, code
-        except (urllib.error.URLError, TimeoutError, OSError):
+                return None, None, None
+            return resp, code, conn
+        except (http.client.HTTPException, ValueError, TimeoutError, OSError):
+            conn.close()
             self._send_jsonrpc_error(502, None, _ERR_UPSTREAM, "upstream MCP request failed")
-            return None, None
+            return None, None, None
 
     def _stream_sse_response(
         self,
@@ -699,8 +806,11 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        deadline = time.monotonic() + MAX_SSE_LIFETIME_SECONDS
         try:
             for sse_event in _iter_sse_events(resp, MAX_SSE_EVENT_BYTES):
+                if time.monotonic() > deadline:
+                    break
                 if sse_event.oversized:
                     err_payload = json.dumps(
                         _jsonrpc_error(
@@ -720,10 +830,28 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     break
 
-                out_event = sse_event.event
+                out_event = sse_event.event or None
                 out_data = sse_event.data_lines
 
-                if sse_target_url is not None and sse_event.event == "endpoint":
+                if out_event == "endpoint":
+                    if sse_target_url is None:
+                        err_payload = json.dumps(
+                            _jsonrpc_error(
+                                None,
+                                ERR_POLICY_DENIED,
+                                "unexpected SSE endpoint event on Streamable HTTP",
+                            ),
+                            separators=(",", ":"),
+                        )
+                        frame = _format_sse_frame(
+                            event="message",
+                            data_lines=[err_payload],
+                            event_id=None,
+                            retry=None,
+                        )
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        break
                     raw_ep = "\n".join(sse_event.data_lines).strip()
                     rewritten = state.register_messages_endpoint(sse_target_url, raw_ep)
                     if rewritten is None:
@@ -745,14 +873,14 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         break
                     out_data = [rewritten]
-                elif sse_event.data_lines and sse_event.event in (None, "message"):
+                elif sse_event.data_lines:
                     joined = "\n".join(sse_event.data_lines).strip()
                     if joined:
                         try:
                             parsed = json.loads(joined)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             parsed = None
-                        if isinstance(parsed, dict):
+                        if isinstance(parsed, (dict, list)):
                             inspected = state.guard.inspect_server_message(parsed)
                             out_data = [json.dumps(inspected, separators=(",", ":"))]
 
@@ -804,41 +932,44 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
         if media == "application/json" or media.endswith("+json"):
             try:
                 parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                self._send_json_bytes(status, raw_body, extra_headers=extra_headers)
+            except (UnicodeDecodeError, ValueError, RecursionError):
+                self._send_jsonrpc_error(502, None, _ERR_UPSTREAM, "invalid JSON from upstream")
                 return
-            if isinstance(parsed, dict):
-                inspected = self.server.proxy_state.guard.inspect_server_message(parsed)
-                out_bytes = json.dumps(inspected, separators=(",", ":")).encode("utf-8")
-                self._send_json_bytes(status, out_bytes, extra_headers=extra_headers)
-                return
-            self._send_json_bytes(status, raw_body, extra_headers=extra_headers)
+            inspected = self.server.proxy_state.guard.inspect_server_message(parsed)
+            out_bytes = json.dumps(inspected, separators=(",", ":")).encode("utf-8")
+            self._send_json_bytes(status, out_bytes, extra_headers=extra_headers)
             return
 
-        self.close_connection = True
-        self.send_response(status)
-        if content_type:
-            self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(raw_body)))
-        for name, value in extra_headers:
-            self.send_header(name, value)
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if raw_body:
-            self.wfile.write(raw_body)
-            self.wfile.flush()
+        if not raw_body.strip():
+            self._send_empty(status, extra_headers=extra_headers)
+            return
 
-    def _run_guarded(self, handler_fn: Any) -> None:
+        self._send_jsonrpc_error(
+            502,
+            None,
+            _ERR_UPSTREAM,
+            f"unsupported upstream Content-Type {media or 'missing'!r}",
+        )
+
+    def _run_guarded(self, handler_fn: Any, *, is_sse: bool = False) -> None:
         if not self._validate_host_header():
             self._send_jsonrpc_error(403, None, ERR_POLICY_DENIED, "invalid Host header")
             return
-        if not self.server.proxy_state.concurrency.acquire(blocking=False):
+        if not self._validate_origin_header():
+            self._send_jsonrpc_error(403, None, ERR_POLICY_DENIED, "invalid Origin header")
+            return
+        sem = (
+            self.server.proxy_state.sse_concurrency
+            if is_sse
+            else self.server.proxy_state.concurrency
+        )
+        if not sem.acquire(blocking=False):
             self._send_jsonrpc_error(429, None, ERR_POLICY_DENIED, "too many concurrent requests")
             return
         try:
             handler_fn()
         finally:
-            self.server.proxy_state.concurrency.release()
+            sem.release()
 
     def _handle_post(self) -> None:
         parsed_req = urllib.parse.urlparse(self.path)
@@ -853,6 +984,16 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
             self._send_jsonrpc_error(404, None, ERR_INVALID_REQUEST, "unsupported MCP proxy path")
             return
 
+        req_media = _content_type_media(self.headers.get("Content-Type"))
+        if req_media not in ("application/json",) and not req_media.endswith("+json"):
+            self._send_jsonrpc_error(
+                415,
+                None,
+                ERR_INVALID_REQUEST,
+                "POST requests must use Content-Type: application/json",
+            )
+            return
+
         body, err_status, err_msg = self._read_request_body()
         if err_status is not None or body is None:
             self._send_jsonrpc_error(
@@ -865,7 +1006,7 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
 
         try:
             decoded = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             self._send_jsonrpc_error(400, None, ERR_PARSE, "invalid JSON")
             return
 
@@ -898,19 +1039,19 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
 
         forward_bytes = json.dumps(forward_msg, separators=(",", ":")).encode("utf-8")
         headers = self._build_upstream_headers(has_body=True)
-        resp, status = self._open_upstream(
+        resp, status, conn = self._open_upstream(
             "POST",
             target_url,
             headers,
             forward_bytes,
             UPSTREAM_TIMEOUT_SECONDS,
         )
-        if resp is None or status is None:
+        if resp is None or status is None or conn is None:
             return
         try:
             self._forward_upstream_response(resp, status)
         finally:
-            resp.close()
+            conn.close()
 
     def _handle_get(self) -> None:
         parsed_req = urllib.parse.urlparse(self.path)
@@ -933,14 +1074,14 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
             return
 
         headers = self._build_upstream_headers(has_body=False)
-        resp, status = self._open_upstream(
+        resp, status, conn = self._open_upstream(
             "GET",
             target_url,
             headers,
             None,
             SSE_TIMEOUT_SECONDS,
         )
-        if resp is None or status is None:
+        if resp is None or status is None or conn is None:
             return
         try:
             self._forward_upstream_response(
@@ -949,7 +1090,7 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
                 sse_target_url=target_url if is_legacy_sse else None,
             )
         finally:
-            resp.close()
+            conn.close()
 
     def _handle_delete(self) -> None:
         parsed_req = urllib.parse.urlparse(self.path)
@@ -967,25 +1108,25 @@ class _McpHttpProxyHandler(BaseHTTPRequestHandler):
             return
 
         headers = self._build_upstream_headers(has_body=False)
-        resp, status = self._open_upstream(
+        resp, status, conn = self._open_upstream(
             "DELETE",
             target_url,
             headers,
             None,
             UPSTREAM_TIMEOUT_SECONDS,
         )
-        if resp is None or status is None:
+        if resp is None or status is None or conn is None:
             return
         try:
             self._forward_upstream_response(resp, status)
         finally:
-            resp.close()
+            conn.close()
 
     def do_POST(self) -> None:  # noqa: N802
         self._run_guarded(self._handle_post)
 
     def do_GET(self) -> None:  # noqa: N802
-        self._run_guarded(self._handle_get)
+        self._run_guarded(self._handle_get, is_sse=True)
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._run_guarded(self._handle_delete)

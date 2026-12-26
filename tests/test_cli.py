@@ -905,3 +905,59 @@ def test_v02_cli_commands_and_flags(monkeypatch, tmp_path, capsys):
         == 2
     )
     capsys.readouterr()
+
+
+def test_group_c_cli_allow_last_quoting_and_hook_fail_closed(monkeypatch, tmp_path, capsys) -> None:
+    import io
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    audit_path = tmp_path / "state" / "hedgerow" / "audit.jsonl"
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    # 1. Control chars / ANSI escape in rule_ids: stripped from display and suppress suggest:.
+    audit_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-26T00:00:00+00:00",
+                "event": "block",
+                "artifact": "demo-1.0.whl",
+                "ecosystem": "pypi",
+                "verdict": "flagged",
+                "rule_ids": ["\x1b[31mBKT-TEST-1\x1b[0m"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["allow", "last", "--no-config"]) == 0
+    out_ctrl = capsys.readouterr().out
+    assert "\x1b[" not in out_ctrl
+    assert "suggest:" not in out_ctrl
+
+    # 2. Shell metacharacters without control chars: suggest: uses shlex.quote().
+    audit_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-26T00:00:00+00:00",
+                "event": "block",
+                "artifact": "evil;id-1.0.whl",
+                "ecosystem": "pypi",
+                "verdict": "flagged",
+                "rule_ids": ["BKT-TEST-1"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["allow", "last", "--no-config"]) == 0
+    out = capsys.readouterr().out
+    assert "suggest:" in out
+    assert "'evil;id'" in out
+
+    # Oversized and empty antigravity hook stdin must deny (fail closed).
+    monkeypatch.setattr("sys.stdin", io.StringIO(" " * (1024 * 1024 + 5)))
+    assert main(["hook", "antigravity"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert main(["hook", "antigravity"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"

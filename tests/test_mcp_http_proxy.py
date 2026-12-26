@@ -544,18 +544,19 @@ def test_legacy_sse_endpoint_rewrite_and_messages_block(
         assert headers["content-type"].startswith("text/event-stream")
         frames = _parse_sse_frames(body)
         assert frames[0]["event"] == "endpoint"
-        assert frames[0]["data"] == "/messages?session_id=abc123"
+        rewritten_ep = frames[0]["data"]
+        assert rewritten_ep.startswith("/messages?session_id=abc123&hedgerow_ep=")
         msg = json.loads(frames[1]["data"])
         assert [t["name"] for t in msg["result"]["tools"]] == ["safe"]
 
-        # Safe call routes through registered custom upstream path.
+        # Safe call routes through registered custom upstream path using opaque endpoint token.
         safe_call = json.dumps(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "safe"}}
         ).encode()
         status, _headers, body = _http_request(
             proxy.bound_port,
             "POST",
-            "/messages?session_id=abc123",
+            rewritten_ep,
             body=safe_call,
             headers={"Content-Type": "application/json"},
         )
@@ -752,6 +753,54 @@ def test_upstream_redirect_rejected_and_oversized_sse_bounded(
         assert len(frames) == 1
         err = json.loads(frames[0]["data"])
         assert err["error"]["code"] == ERR_INVALID_REQUEST
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_http_proxy_redteam_imds_origin_and_content_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # CRIT #3: CGNAT / Alibaba IMDS / NAT64 blocked.
+    for url in (
+        "http://100.100.100.200/latest/meta-data/",
+        "http://100.64.0.1/mcp",
+        "http://[64:ff9b::127.0.0.1]/mcp",
+    ):
+        with pytest.raises(ValueError):
+            validate_upstream_mcp_url(url, allow_private=False)
+
+    upstream = _MockMcpUpstreamServer()
+    _start_thread(upstream)
+    proxy, _state = create_mcp_http_proxy(
+        f"{upstream.base_url}/mcp",
+        pin_file=tmp_path / "pins.json",
+        allow_private_upstream=True,
+    )
+    _start_thread(proxy)
+    try:
+        # HIGH #10: cross-origin Origin rejected with 403.
+        status, _h, _b = _http_request(
+            proxy.bound_port,
+            "POST",
+            "/mcp",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        assert status == 403
+
+        # HIGH #10: text/plain POST rejected with 415.
+        status, _h, _b = _http_request(
+            proxy.bound_port,
+            "POST",
+            "/mcp",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert status == 415
     finally:
         proxy.shutdown()
         proxy.server_close()
