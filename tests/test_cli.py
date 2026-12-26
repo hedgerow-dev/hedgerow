@@ -772,3 +772,136 @@ def test_reload_hint_emitted_only_when_daemon_running(monkeypatch, tmp_path, cap
 
     assert main(["config", "set", "proxy.min_age", "3d"]) == 0
     assert hint in capsys.readouterr().err
+
+
+def test_v02_cli_commands_and_flags(monkeypatch, tmp_path, capsys):
+    _isolate_xdg(monkeypatch, tmp_path)
+
+    # enable --dry-run
+    assert main(["enable", "--dry-run", "--shell", "zsh"]) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run]" in out
+
+    # agent status
+    assert main(["agent", "status", "--json"]) == 0
+    status_data = json.loads(capsys.readouterr().out)
+    assert "claude-code" in status_data
+    assert "antigravity" in status_data
+    assert "opencode" not in status_data
+
+    # allow add --expires + allow last
+    allowlist = tmp_path / "allow.json"
+    assert (
+        main(
+            [
+                "allow",
+                "add",
+                "--no-config",
+                "--allowlist",
+                str(allowlist),
+                "--rule",
+                "BKT-TEST-9",
+                "--package",
+                "demo-exp",
+                "--reason",
+                "temp",
+                "--expires",
+                "24h",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    doc = json.loads(allowlist.read_text(encoding="utf-8"))
+    assert doc["allow"][0]["expires_at"]
+
+    audit_file = tmp_path / "state" / "hedgerow" / "audit.jsonl"
+    audit_file.parent.mkdir(parents=True, exist_ok=True)
+    audit_file.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-26T00:00:00+00:00",
+                "event": "block",
+                "ecosystem": "pypi",
+                "artifact": "evil-1.0.0.whl",
+                "sha256": "b" * 64,
+                "verdict": "flagged",
+                "rule_ids": ["BKT-PTH-001"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert main(["allow", "last", "--no-config"]) == 0
+    last_out = capsys.readouterr().out
+    assert "evil-1.0.0.whl" in last_out
+    assert "suggest: hedgerow allow add" in last_out
+    assert "b" * 64 in last_out
+
+    # hedgerow log formats daemon block records cleanly
+    assert main(["log", "--no-config", "--path", str(audit_file)]) == 0
+    log_out = capsys.readouterr().out
+    assert "BLOCK" in log_out
+    assert "evil-1.0.0.whl" in log_out
+    assert "BKT-PTH-001" in log_out
+
+    # audit --host --fail-on never returns 0 even with findings
+    monkeypatch.setattr(
+        "hedgerow.host_audit.audit_host",
+        lambda **kwargs: {
+            "target": str(tmp_path),
+            "verdict": "flagged",
+            "status": "flagged",
+            "counts": {"mcp_configs": 0, "mcp_servers": 0, "agent_files": 1},
+            "findings": [
+                {
+                    "rule_id": "HGR-AGENT-002",
+                    "severity": "high",
+                    "target": "SKILL.md",
+                    "message": "hit",
+                    "coverage_gap": False,
+                }
+            ],
+            "skipped": [],
+        },
+    )
+    assert main(["audit", "--host", "--offline", "--fail-on", "never", "--format", "json"]) == 0
+    host_json = json.loads(capsys.readouterr().out)
+    assert host_json["verdict"] == "flagged"
+    assert main(["audit", "--host", "--offline", "--fail-on", "high", "--format", "text"]) == 1
+    capsys.readouterr()
+
+    # hook antigravity
+    import io
+
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(json.dumps({"tool": "run_command", "arguments": {"command": "echo hi"}})),
+    )
+    assert main(["hook", "antigravity"]) == 0
+    hook_resp = json.loads(capsys.readouterr().out)
+    assert hook_resp["decision"] in ("allow", "deny")
+
+    # mcp-policy init + check
+    pol_path = tmp_path / "policy.json"
+    assert main(["mcp-policy", "init", "--profile", "strict", "--output", str(pol_path)]) == 0
+    capsys.readouterr()
+    assert main(["mcp-policy", "check", str(pol_path), "--json"]) == 0
+    pol_summary = json.loads(capsys.readouterr().out)
+    assert pol_summary["ok"] is True
+    assert pol_summary["profile"] == "strict"
+
+    # mcp-proxy rejects non-loopback bind host cleanly
+    assert (
+        main(
+            [
+                "mcp-proxy",
+                "--upstream",
+                "https://mcp.example.com/mcp",
+                "--host",
+                "0.0.0.0",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()

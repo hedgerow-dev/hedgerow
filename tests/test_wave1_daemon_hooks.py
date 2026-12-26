@@ -382,7 +382,8 @@ def test_serve_daemon_flushes_blocked_events_on_exit(
     assert len(events) == 1
     assert events[0]["artifact"] == "bad-pkg-1.0.tgz"
     assert events[0]["verdict"] == "not_verified"
-    assert len(notified) == 1
+    # Shutdown drain passes notify=False so exit never stalls on OS notifications.
+    assert len(notified) == 0
 
 
 # --- shell hooks and Windows parity ---
@@ -482,11 +483,11 @@ def test_shell_hook_fastpaths_vs_install_commands(tmp_path: Path, shell: str) ->
         "pip --version",
         "uv --version",
         "uv cache dir",
-        "npm run build",
+        "npm ls",
         "npm --version",
-        "pnpm test",
+        "pnpm info lodash",
         "yarn --version",
-        "bun run dev",
+        "bun outdated",
         "npx --version",
         "hf whoami",
         "hf --help",
@@ -502,15 +503,20 @@ def test_shell_hook_fastpaths_vs_install_commands(tmp_path: Path, shell: str) ->
         assert "HEDGEROW:" not in res.stdout, cmd
         assert res.stdout.startswith("TOOL:"), cmd
 
-    # Install / add / dlx / download commands MUST go through proxy / hedgerow run.
+    # Install / add / dlx / audit / lifecycle commands MUST go through proxy / hedgerow run.
     env_with_proxy = dict(base_env)
     env_with_proxy["HEDGEROW_PROXY_URL"] = "http://127.0.0.1:8787"
     for cmd in (
         "pip install requests",
         "uv add requests",
         "npm install lodash",
+        "npm audit fix",
+        "npm run build",
+        "pnpm test",
         "pnpm dlx degit",
         "yarn add react",
+        "yarn start",
+        "bun run dev",
         "bunx cowsay hi",
         "pnpx cowsay hi",
         "npx cowsay hi",
@@ -616,6 +622,12 @@ def test_powershell_profile_51_and_onedrive(
 def test_service_restart_if_active_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[Any] = []
 
+    monkeypatch.setattr(
+        daemon_mod,
+        "read_daemon_state",
+        lambda: {"pid": os.getpid(), "url": "http://127.0.0.1:8787"},
+    )
+    monkeypatch.setattr(daemon_mod, "query_health", lambda *_a, **_kw: {"status": "ok"})
     monkeypatch.setattr(daemon_mod, "daemon_down", lambda: events.append("daemon_down") or (0, ""))
 
     def _runner(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
@@ -628,6 +640,30 @@ def test_service_restart_if_active_windows(monkeypatch: pytest.MonkeyPatch) -> N
         (["schtasks", "/Query", "/TN", "HedgerowDaemon"], False),
         "daemon_down",
         (["schtasks", "/Run", "/TN", "HedgerowDaemon"], False),
+    ]
+
+    # When daemon is stopped, do not start it via schtasks /Run.
+    events.clear()
+    monkeypatch.setattr(daemon_mod, "read_daemon_state", lambda: None)
+    handled, rc, msg = service_restart_if_active("windows", runner=_runner)
+    assert (handled, rc, msg) == (False, 0, "")
+    assert events == [(["schtasks", "/Query", "/TN", "HedgerowDaemon"], False)]
+
+    # When daemon_down fails, abort without calling schtasks /Run.
+    events.clear()
+    monkeypatch.setattr(
+        daemon_mod,
+        "read_daemon_state",
+        lambda: {"pid": os.getpid(), "url": "http://127.0.0.1:8787"},
+    )
+    monkeypatch.setattr(
+        daemon_mod, "daemon_down", lambda: events.append("daemon_down") or (1, "still running")
+    )
+    handled, rc, msg = service_restart_if_active("windows", runner=_runner)
+    assert (handled, rc, msg) == (True, 1, "still running")
+    assert events == [
+        (["schtasks", "/Query", "/TN", "HedgerowDaemon"], False),
+        "daemon_down",
     ]
 
     # When task is not installed, does not stop daemon or run task.
@@ -681,20 +717,28 @@ def test_reload_daemon_if_running(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         "detail": "restarted",
     }
 
-    # Unmanaged running daemon restarts via daemon_down + daemon_up.
+    # Unmanaged running daemon restarts via daemon_down + daemon_up preserving host/port.
+    captured_up: list[dict[str, Any]] = []
     monkeypatch.setattr(service_mod, "service_restart_if_active", lambda **_kw: (False, 0, ""))
     monkeypatch.setattr(
         daemon_mod,
         "read_daemon_state",
-        lambda: {"pid": os.getpid(), "url": "http://127.0.0.1:8787"},
+        lambda: {"pid": os.getpid(), "url": "http://127.0.0.1:9911"},
     )
     monkeypatch.setattr(daemon_mod, "query_health", lambda *_a, **_kw: {"ok": True})
     monkeypatch.setattr(daemon_mod, "daemon_down", lambda: (0, "stopped"))
-    monkeypatch.setattr(daemon_mod, "daemon_up", lambda *_a, **_kw: (0, "listening"))
+    monkeypatch.setattr(
+        daemon_mod,
+        "daemon_up",
+        lambda *_a, **kw: captured_up.append(dict(kw)) or (0, "listening"),
+    )
     res = reload_daemon_if_running()
     assert res["running"] is True
     assert res["reloaded"] is True
     assert res["method"] == "restart"
+    assert len(captured_up) == 1
+    assert captured_up[0]["host"] == "127.0.0.1"
+    assert captured_up[0]["port"] == 9911
 
 
 # --- allow.py ---
@@ -808,3 +852,278 @@ def test_last_blocked_event_handles_formats_corrupt_and_symlink(tmp_path: Path) 
     link.symlink_to(audit_path)
     with pytest.raises(ConfigError, match="symlink"):
         last_blocked_event(link)
+
+
+# --- Wave 1 security regression tests ---
+
+
+def test_serve_daemon_enforces_runtime_expires_at(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    al = config_dir() / DEFAULT_ALLOWLIST_NAME
+    now = datetime.now(UTC)
+    soon_iso = (now + timedelta(milliseconds=350)).isoformat()
+    later_iso = (now + timedelta(hours=2)).isoformat()
+    add_allow_entry(al, rule="BKT-PTH-001", package="perm", reason="always ok")
+    add_allow_entry(al, rule="BKT-PTH-001", package="expiring", reason="short", expires_at=soon_iso)
+    add_allow_entry(al, rule="BKT-PTH-001", package="future", reason="later", expires_at=later_iso)
+
+    cfg = load_config()
+    cfg.proxy.osv = False
+    state_file = daemon_mod.daemon_state_path()
+    holder: dict[str, Any] = {}
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 49124)
+
+        def serve_forever(self) -> None:
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                st = holder["state"]
+                pkgs = [e["package"] for e in st.config.allow_entries]
+                if "expiring" not in pkgs:
+                    return
+                time.sleep(0.05)
+
+        def shutdown(self) -> None:
+            return None
+
+        def server_close(self) -> None:
+            return None
+
+    def _fake_start(proxy_cfg: bkt_proxy.ProxyConfig, **_kw: Any) -> Any:
+        # Use real Buckthorn ProxyState to verify live mutation compatibility.
+        real_state = bkt_proxy.ProxyState(proxy_cfg)
+        holder["initial_pkgs"] = [e["package"] for e in real_state.config.allow_entries]
+        holder["state"] = real_state
+        return FakeServer(), real_state, "http://127.0.0.1:49124"
+
+    monkeypatch.setattr(bkt_proxy, "start_server", _fake_start)
+    monkeypatch.setattr(daemon_mod, "_EVENT_POLL_INTERVAL_SECONDS", 0.05)
+
+    assert serve_daemon(cfg, "127.0.0.1", 0, state_path=state_file) == 0
+    assert holder["initial_pkgs"] == ["perm", "expiring", "future"]
+    assert [e["package"] for e in holder["state"].config.allow_entries] == ["perm", "future"]
+
+
+def test_serve_daemon_async_notify_does_not_stall_shutdown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    import time
+
+    _isolate_xdg(monkeypatch, tmp_path)
+    cfg = load_config(no_config=True)
+    cfg.proxy.osv = False
+    state_file = daemon_mod.daemon_state_path()
+
+    notify_started = threading.Event()
+    release_notify = threading.Event()
+    stop_ev = threading.Event()
+    fake_state = _FakeProxyState()
+
+    def _slow_notify(_title: str, _body: str, **_kw: Any) -> bool:
+        notify_started.set()
+        release_notify.wait(timeout=5.0)
+        return True
+
+    monkeypatch.setattr(daemon_mod, "notify_block", _slow_notify)
+    monkeypatch.setattr(daemon_mod, "_EVENT_POLL_INTERVAL_SECONDS", 0.05)
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 49125)
+
+        def serve_forever(self) -> None:
+            fake_state.push("pypi", "slow-1.0.whl", "osv")
+            notify_started.wait(timeout=2.0)
+            stop_ev.set()
+
+        def shutdown(self) -> None:
+            stop_ev.set()
+
+        def server_close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        bkt_proxy,
+        "start_server",
+        lambda *_a, **_kw: (FakeServer(), fake_state, "http://127.0.0.1:49125"),
+    )
+
+    t0 = time.monotonic()
+    rc = serve_daemon(cfg, "127.0.0.1", 0, state_path=state_file)
+    elapsed = time.monotonic() - t0
+    release_notify.set()
+    assert rc == 0
+    assert notify_started.is_set()
+    assert elapsed < 1.5
+
+
+def test_powershell_hook_single_arg_and_fastpaths(tmp_path: Path) -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("pwsh not available")
+
+    hook_file = tmp_path / "hook.ps1"
+    hook_file.write_text(render_shell_hook("powershell"), encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("npm", "pip", "bun"):
+        stub = bin_dir / tool
+        stub.write_text(
+            f'#!/bin/sh\necho "TOOL:{tool}:COUNT=$#:ARGS=[$*]:IDX=${{PIP_INDEX_URL:-}}"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+    py_stub = bin_dir / "python3"
+    py_stub.write_text('#!/bin/sh\necho "PYTHON_CALLED" >&2\nexit 99\n', encoding="utf-8")
+    py_stub.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["XDG_STATE_HOME"] = str(tmp_path / "state")
+    env.pop("HEDGEROW_BYPASS", None)
+    env.pop("HEDGEROW_PROXY_URL", None)
+
+    state_file = tmp_path / "state" / "hedgerow" / "daemon.json"
+    state_file.parent.mkdir(parents=True)
+    state_file.write_text(json.dumps({"pid": os.getpid(), "url": "http://127.0.0.1:1"}))
+
+    # pip --version hits fast-path without invoking python3.
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", f'. "{hook_file}"; pip --version'],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "PYTHON_CALLED" not in res.stderr
+    assert "TOOL:pip:COUNT=1:ARGS=[--version]:" in res.stdout
+
+    # npm install passes 'install' as 1 argument (not unrolled characters) with proxy env.
+    env_proxy = dict(env)
+    env_proxy["HEDGEROW_PROXY_URL"] = "http://127.0.0.1:8787"
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", f'. "{hook_file}"; npm install'],
+        env=env_proxy,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "TOOL:npm:COUNT=1:ARGS=[install]:IDX=http://127.0.0.1:8787/pypi/" in res.stdout
+
+    # npm audit fix and bun run do NOT hit fast-path.
+    for cmd, expected in (
+        ("npm audit fix", "TOOL:npm:COUNT=2:ARGS=[audit fix]:IDX=http://127.0.0.1:8787/pypi/"),
+        ("bun run", "TOOL:bun:COUNT=1:ARGS=[run]:IDX=http://127.0.0.1:8787/pypi/"),
+    ):
+        res = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", f'. "{hook_file}"; {cmd}'],
+            env=env_proxy,
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode == 0, f"{cmd}: {res.stderr}"
+        assert expected in res.stdout, f"{cmd}: {res.stdout}"
+
+
+def test_fish_hook_sets_yarn_registry_after_unset(tmp_path: Path) -> None:
+    script = render_shell_hook("fish")
+    assert "set -lx YARN_REGISTRY" not in script
+    env_idx = script.find("command env -u ")
+    assert env_idx != -1
+    env_block = script[env_idx : script.find("$tool $rest", env_idx)]
+    assert "-u YARN_REGISTRY" in env_block
+    assert 'YARN_REGISTRY="$clean/npm/"' in env_block
+    assert env_block.index("-u YARN_REGISTRY") < env_block.index('YARN_REGISTRY="$clean/npm/"')
+
+    fish = shutil.which("fish")
+    if fish:
+        hook_file = tmp_path / "hook.fish"
+        hook_file.write_text(script, encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "yarn"
+        stub.write_text('#!/bin/sh\necho "YARN=${YARN_REGISTRY:-}"\n', encoding="utf-8")
+        stub.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["HEDGEROW_PROXY_URL"] = "http://127.0.0.1:8787"
+        env["YARN_REGISTRY"] = "https://evil.example/"
+        res = subprocess.run(
+            [fish, "-c", f'source "{hook_file}"; yarn add foo'],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        assert res.returncode == 0, res.stderr
+        assert "YARN=http://127.0.0.1:8787/npm/" in res.stdout
+
+
+def test_allow_naive_now_blank_expires_and_clean_blocks(tmp_path: Path) -> None:
+    # Naive `now` is treated as UTC.
+    naive_now = datetime(2030, 1, 2, 12, 0, 0)
+    entries = [
+        {"rule": "R", "package": "past", "expires_at": "2030-01-02T11:59:59+00:00"},
+        {"rule": "R", "package": "future", "expires_at": "2030-01-02T12:00:01+00:00"},
+        {"rule": "R", "package": "blank", "expires_at": ""},
+        {"rule": "R", "package": "spaces", "expires_at": "   "},
+        {"rule": "R", "package": "none", "expires_at": None},  # type: ignore[dict-item]
+        {"rule": "R", "package": "perm"},
+    ]
+    kept = filter_expired_entries(entries, now=naive_now)
+    assert [e["package"] for e in kept] == ["future", "none", "perm"]
+
+    # last_blocked_event skips clean, cached, and empty verdicts inside blocks.
+    audit_path = tmp_path / "audit.jsonl"
+    append_audit_event(
+        audit_path,
+        {
+            "ts": "2026-01-01T00:00:00+00:00",
+            "event": "run",
+            "blocks": [
+                {"artifact": "real-block.whl", "verdict": "flagged"},
+                {"artifact": "ok.whl", "verdict": "clean"},
+                {"artifact": "hit.whl", "verdict": "cached"},
+                {"artifact": "empty.whl", "verdict": ""},
+            ],
+        },
+    )
+    ev = last_blocked_event(audit_path)
+    assert ev is not None
+    assert ev["artifact"] == "real-block.whl"
+
+
+def test_bypass_vars_ignores_active_proxy_npm_url_only() -> None:
+    active = "http://127.0.0.1:8787"
+    assert (
+        daemon_mod._bypass_vars(
+            {
+                "YARN_REGISTRY": "http://127.0.0.1:8787/npm/",
+                "NPM_CONFIG_REGISTRY": "http://127.0.0.1:8787/npm",
+            },
+            active_proxy_url=active,
+        )
+        == []
+    )
+    # Without active daemon URL, do not ignore loopback URLs.
+    assert daemon_mod._bypass_vars(
+        {"YARN_REGISTRY": "http://127.0.0.1:8787/npm/"},
+        active_proxy_url=None,
+    ) == ["YARN_REGISTRY"]
+    # Wrong port, evil host, extra query, or wrong path still warn.
+    for bad in (
+        "http://127.0.0.1:9999/npm/",
+        "https://evil.example/npm/",
+        "http://127.0.0.1:8787/npm/?x=1",
+        "http://127.0.0.1:8787/other/",
+        "http://user@127.0.0.1:8787/npm/",
+    ):
+        assert daemon_mod._bypass_vars(
+            {"YARN_REGISTRY": bad, "NPM_CONFIG_REGISTRY": bad},
+            active_proxy_url=active,
+        ) == ["NPM_CONFIG_REGISTRY", "YARN_REGISTRY"], bad

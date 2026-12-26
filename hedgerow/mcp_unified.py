@@ -29,6 +29,7 @@ ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
 ERR_METHOD_NOT_FOUND = -32601
 ERR_INVALID_PARAMS = -32602
+ERR_INTERNAL = -32603
 
 _READ_ONLY_LOCAL = {"readOnlyHint": True, "openWorldHint": False}
 _READ_ONLY_NETWORK = {"readOnlyHint": True, "openWorldHint": True}
@@ -235,9 +236,19 @@ def _require_str(arguments: dict[str, Any], key: str, *, allow_empty: bool = Fal
     val = arguments[key]
     if not isinstance(val, str):
         raise ValueError(f"argument {key!r} must be a string")
+    if "\x00" in val:
+        raise ValueError(f"argument {key!r} must not contain NUL bytes")
     if not allow_empty and not val.strip():
         raise ValueError(f"argument {key!r} must not be empty")
     return val
+
+
+def _require_safe_path_str(arguments: dict[str, Any], key: str) -> str:
+    raw = _require_str(arguments, key)
+    target = Path(raw).expanduser()
+    if target.is_symlink():
+        raise ValueError(f"refusing symlink path for argument {key!r}")
+    return raw
 
 
 def _optional_str(arguments: dict[str, Any], key: str, default: str) -> str:
@@ -246,6 +257,8 @@ def _optional_str(arguments: dict[str, Any], key: str, default: str) -> str:
     val = arguments[key]
     if not isinstance(val, str):
         raise ValueError(f"argument {key!r} must be a string")
+    if "\x00" in val:
+        raise ValueError(f"argument {key!r} must not contain NUL bytes")
     return val
 
 
@@ -260,7 +273,7 @@ def _optional_bool(arguments: dict[str, Any], key: str, default: bool) -> bool:
 
 def _call_scan_path(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"path"}))
-    return bkt_mcp_server.scan_path(_require_str(arguments, "path"))
+    return bkt_mcp_server.scan_path(_require_safe_path_str(arguments, "path"))
 
 
 def _call_check_release(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -274,10 +287,13 @@ def _call_check_release(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _call_diff_releases(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"old", "new"}))
-    return bkt_mcp_server.diff_releases(
-        _require_str(arguments, "old"),
-        _require_str(arguments, "new"),
-    )
+    old_val = _require_str(arguments, "old")
+    new_val = _require_str(arguments, "new")
+    for label, candidate in (("old", old_val), ("new", new_val)):
+        p = Path(candidate).expanduser()
+        if p.is_symlink():
+            raise ValueError(f"refusing symlink path for argument {label!r}")
+    return bkt_mcp_server.diff_releases(old_val, new_val)
 
 
 def _call_check_hf_repo(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -293,7 +309,7 @@ def _call_check_mcp_config(arguments: dict[str, Any]) -> dict[str, Any]:
 def _call_scan_model_path(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"path", "fail_on", "check_weight_values"}))
     return hayward_mcp_server.scan_path(
-        _require_str(arguments, "path"),
+        _require_safe_path_str(arguments, "path"),
         fail_on=_optional_str(arguments, "fail_on", "high"),
         check_weight_values=_optional_bool(arguments, "check_weight_values", False),
     )
@@ -302,7 +318,7 @@ def _call_scan_model_path(arguments: dict[str, Any]) -> dict[str, Any]:
 def _call_check_weight_values(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"path", "fail_on"}))
     return hayward_mcp_server.scan_path(
-        _require_str(arguments, "path"),
+        _require_safe_path_str(arguments, "path"),
         fail_on=_optional_str(arguments, "fail_on", "high"),
         check_weight_values=True,
     )
@@ -310,7 +326,7 @@ def _call_check_weight_values(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def _call_hedgerow_audit(arguments: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(arguments, frozenset({"path", "offline", "no_config"}))
-    target = Path(_require_str(arguments, "path"))
+    target = Path(_require_safe_path_str(arguments, "path"))
     offline = _optional_bool(arguments, "offline", False)
     no_config = _optional_bool(arguments, "no_config", False)
     cfg = load_config(no_config=no_config)
@@ -351,6 +367,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "content": [{"type": "text", "text": str(exc)}],
             "isError": True,
         }
+    except Exception as exc:
+        return {
+            "content": [{"type": "text", "text": f"internal error: {type(exc).__name__}"}],
+            "isError": True,
+        }
     return {
         "content": [{"type": "text", "text": json.dumps(payload)}],
         "isError": False,
@@ -374,7 +395,7 @@ def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
 
 
 def _valid_id(raw: Any) -> bool:
-    return raw is None or (isinstance(raw, (str, int)) and not isinstance(raw, bool))
+    return isinstance(raw, (str, int)) and not isinstance(raw, bool)
 
 
 def _handle_request(msg: Any) -> dict[str, Any] | None:
@@ -455,35 +476,58 @@ def _handle_request(msg: Any) -> dict[str, Any] | None:
 
 
 def _read_bounded_line(stream: BinaryIO | TextIO, max_bytes: int) -> tuple[bytes | None, bool]:
-    """Read one newline-terminated line up to `max_bytes` payload bytes.
+    """Read one newline-terminated line up to `max_bytes` UTF-8 payload bytes.
 
     Returns `(line_bytes, oversized)`. Returns `(None, False)` on clean EOF.
     If the line exceeds `max_bytes`, drains through the next newline without
     buffering the full oversized line in memory.
     """
     is_text = isinstance(stream, io.TextIOBase)
-    chunk = stream.readline(max_bytes + 1)
-    if not chunk:
-        return None, False
+    if not is_text:
+        chunk = stream.readline(max_bytes + 1)
+        if not chunk:
+            return None, False
+        if not chunk.endswith(b"\n"):
+            if len(chunk) > max_bytes:
+                while True:
+                    extra = stream.readline(max_bytes)
+                    if not extra or extra.endswith(b"\n"):
+                        break
+                return b"", True
+            return chunk, False
+        payload = chunk.rstrip(b"\r\n")
+        if len(payload) > max_bytes:
+            return b"", True
+        return payload, False
 
-    raw = chunk.encode("utf-8") if is_text else chunk
-    if not raw.endswith(b"\n"):
-        if len(raw) > max_bytes:
-            # Drain remainder of oversized line in bounded chunks.
+    parts: list[bytes] = []
+    total_bytes = 0
+    saw_any = False
+    while True:
+        remaining = max_bytes - total_bytes
+        read_limit = min(4096, max(1, remaining + 1))
+        text_chunk = stream.readline(read_limit)
+        if not text_chunk:
+            break
+        saw_any = True
+        encoded = text_chunk.encode("utf-8")
+        if encoded.endswith(b"\n"):
+            payload = encoded.rstrip(b"\r\n")
+            if total_bytes + len(payload) > max_bytes:
+                return b"", True
+            parts.append(payload)
+            return b"".join(parts), False
+        total_bytes += len(encoded)
+        if total_bytes > max_bytes:
             while True:
-                extra = stream.readline(max_bytes)
-                if not extra:
-                    break
-                extra_raw = extra.encode("utf-8") if is_text else extra
-                if extra_raw.endswith(b"\n"):
+                extra = stream.readline(4096)
+                if not extra or extra.endswith("\n"):
                     break
             return b"", True
-        return raw, False
-
-    payload = raw.rstrip(b"\r\n")
-    if len(payload) > max_bytes:
-        return b"", True
-    return payload, False
+        parts.append(encoded)
+    if not saw_any:
+        return None, False
+    return b"".join(parts), False
 
 
 def _write_message(stream: BinaryIO | TextIO, payload: dict[str, Any]) -> None:
@@ -528,6 +572,15 @@ def serve_unified_mcp(
             _write_message(out_stream, _jsonrpc_error(None, ERR_PARSE, "invalid JSON"))
             continue
 
-        response = _handle_request(msg)
+        try:
+            response = _handle_request(msg)
+        except Exception as exc:
+            raw_id = msg.get("id") if isinstance(msg, dict) else None
+            err_id = raw_id if _valid_id(raw_id) else None
+            response = _jsonrpc_error(
+                err_id,
+                ERR_INTERNAL,
+                f"internal error: {type(exc).__name__}",
+            )
         if response is not None:
             _write_message(out_stream, response)

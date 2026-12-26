@@ -46,6 +46,7 @@ from hedgerow.allow import (
     add_ack_entry,
     add_allow_entry,
     list_entries,
+    parse_expires,
     remove_entries,
 )
 from hedgerow.audit import AuditError, audit_repo, render_sarif
@@ -147,9 +148,7 @@ _MODEL_SUFFIXES = (
 )
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_VALID_SHELLS = frozenset(
-    {"zsh", "bash", "fish", "powershell", "claude-code", "antigravity", "opencode"}
-)
+_VALID_SHELLS = frozenset({"zsh", "bash", "fish", "powershell", "claude-code", "antigravity"})
 _WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -424,19 +423,28 @@ def _collect_ui_shells() -> dict[str, Any]:
     data = collect_shell_status()
     targets = list(data.get("targets") or [])
     seen_ids = {str(t.get("id") or "") for t in targets}
-    hooks = agent_hook_status()
-    for agent_id, label in (("antigravity", "Antigravity"), ("opencode", "OpenCode")):
-        if agent_id in seen_ids:
-            continue
-        info = hooks.get(agent_id) or {}
+    if "antigravity" not in seen_ids:
+        hooks = agent_hook_status()
+        info = hooks.get("antigravity") or {}
         installed = bool(info.get("installed"))
+        err = info.get("error")
+        if err:
+            status = "unavailable"
+            detail = str(err)
+        elif installed:
+            status = "connected"
+            detail = "hedgerow agent hook installed"
+        else:
+            status = "not_connected"
+            detail = "hook not installed"
         targets.append(
             {
-                "id": agent_id,
-                "name": label,
-                "status": "connected" if installed else "not_connected",
+                "id": "antigravity",
+                "name": "Antigravity",
+                "kind": "agent",
+                "status": status,
                 "path": str(info.get("path") or ""),
-                "detail": "hedgerow agent hook installed" if installed else "hook not installed",
+                "detail": detail,
             }
         )
     return {"targets": targets, "bypass_env": [k for k in BYPASS_ENV_VARS if os.environ.get(k)]}
@@ -550,6 +558,7 @@ class UIServerState:
         self.max_upload_bytes = max_upload_bytes
         self.work_sem = threading.BoundedSemaphore(concurrency_limit)
         self.upload_sem = threading.BoundedSemaphore(UPLOAD_CONCURRENCY_LIMIT)
+        self.host_audit_sem = threading.BoundedSemaphore(1)
         self.daemon_lock = threading.Lock()
         self._lock = threading.Lock()
         self._bootstrap_token = secrets.token_urlsafe(32)
@@ -1019,6 +1028,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 ui_state.upload_sem.release()
             return
 
+        if path == "/api/audit-host":
+            if not ui_state.host_audit_sem.acquire(blocking=False):
+                self._send_json(503, {"error": "host audit already running, retry shortly"})
+                return
+            try:
+                self._handle_audit_host()
+            finally:
+                ui_state.host_audit_sem.release()
+            return
+
         if not ui_state.work_sem.acquire(blocking=False):
             self._send_json(503, {"error": "server busy, retry shortly"})
             return
@@ -1078,6 +1097,28 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         self._send_json(status, payload)
+
+    def _handle_audit_host(self) -> None:
+        ui_state = self.server.ui_state
+        cfg = ui_state.current_config()
+        body, err_status, err_msg = self._read_json_body()
+        if err_status is not None or body is None:
+            self._send_json(err_status or 400, {"error": err_msg or "invalid body"})
+            return
+        raw_offline = body.get("offline", True)
+        if not isinstance(raw_offline, bool):
+            self._send_json(400, {"error": "offline must be a boolean"})
+            return
+        allowlist_path = cfg.proxy.effective_allowlist(use_default=not cfg.no_config)
+        try:
+            report = audit_host(offline=raw_offline, allowlist_path=allowlist_path)
+        except (AuditError, ConfigError, ValueError):
+            self._send_json(400, {"error": "host audit failed due to invalid configuration"})
+            return
+        except OSError:
+            self._send_json(500, {"error": "host audit failed"})
+            return
+        self._send_json(200, report)
 
     def _handle_gated_post(self, path: str) -> None:
         ui_state = self.server.ui_state
@@ -1146,6 +1187,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 version = _validate_optional_str(body, "version")
                 ecosystem = _validate_optional_str(body, "ecosystem")
                 file_val = _validate_optional_str(body, "file")
+                expires_raw = _validate_optional_str(body, "expires_at") or _validate_optional_str(
+                    body, "expires"
+                )
+                expires_at = parse_expires(expires_raw)
                 if rule in COVERAGE_RULE_IDS:
                     raise ConfigError(
                         f"{rule} is a coverage gap and must use hash-pinned acknowledge_unverified"
@@ -1158,6 +1203,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     version=version,
                     ecosystem=ecosystem,
                     file=file_val,
+                    expires_at=expires_at,
                 )
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -1181,6 +1227,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 version = _validate_nonempty_str(body, "version")
                 sha256_val = _validate_nonempty_str(body, "sha256")
                 reason = _validate_nonempty_str(body, "reason")
+                expires_raw = _validate_optional_str(body, "expires_at") or _validate_optional_str(
+                    body, "expires"
+                )
+                expires_at = parse_expires(expires_raw)
                 entry = add_ack_entry(
                     target,
                     rule=rule,
@@ -1188,6 +1238,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     version=version,
                     sha256=sha256_val,
                     reason=reason,
+                    expires_at=expires_at,
                 )
             except (ValueError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
@@ -1284,14 +1335,13 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     {"ok": rc in (0, 1), "shell": shell, "diff": msg},
                 )
                 return
-            if shell in ("antigravity", "opencode"):
+            if shell == "antigravity":
                 try:
                     if uninstall:
                         res = uninstall_agent_hook(shell, dry_run=True)
-                        diff = json.dumps(res, indent=2)
                     else:
                         res = install_agent_hook(shell, dry_run=True)
-                        diff = json.dumps(res, indent=2)
+                    diff = str(res.get("diff") or "") or json.dumps(res, indent=2)
                 except (AgentScanError, ConfigError, OSError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "shell": shell, "error": str(exc)})
                     return
@@ -1319,7 +1369,7 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     {"ok": rc == 0, "shell": shell, "message": msg},
                 )
                 return
-            if shell in ("antigravity", "opencode"):
+            if shell == "antigravity":
                 try:
                     if uninstall:
                         res = uninstall_agent_hook(shell)
@@ -1383,19 +1433,6 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, render_sarif(report))
             else:
                 self._send_json(200, report)
-            return
-
-        if path == "/api/audit-host":
-            raw_offline = body.get("offline", True)
-            if not isinstance(raw_offline, bool):
-                self._send_json(400, {"error": "offline must be a boolean"})
-                return
-            try:
-                report = audit_host(offline=raw_offline)
-            except (AuditError, ConfigError, OSError, ValueError) as exc:
-                self._send_json(500, {"error": str(exc)})
-                return
-            self._send_json(200, report)
             return
 
         if path == "/api/cache/clear":

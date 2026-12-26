@@ -101,8 +101,8 @@ def test_shell_hook_syntax_and_hardening(capsys, shell):
     assert "X-Hedgerow-Proxy" in script
     assert "YARN_NPM_REGISTRY_SERVER" in script
     if shell == "fish":
-        assert "set -lx PIP_INDEX_URL" in script
-        assert "env PIP_INDEX_URL" not in script
+        assert 'PIP_INDEX_URL="$clean/pypi/"' in script
+        assert 'YARN_REGISTRY="$clean/npm/"' in script
     exe = shutil.which(shell)
     if exe and shell in ("zsh", "bash"):
         res = subprocess.run([exe, "-n"], input=script, text=True, capture_output=True)

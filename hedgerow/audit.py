@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import os
 import urllib.parse
 from collections.abc import Callable
@@ -20,7 +21,7 @@ from hayward.findings import is_coverage_gap
 from hayward.scanner import ModelFileScanner
 
 from hedgerow import __version__
-from hedgerow.agent_scan import scan_agent_files
+from hedgerow.agent_scan import AgentScanError, read_safe_text, scan_agent_files
 from hedgerow.allow import filter_expired_entries
 from hedgerow.config import ConfigError, HedgerowConfig
 from hedgerow.daemon import resolve_osv_snapshot
@@ -139,6 +140,14 @@ def _normalize_bkt_results(
     return findings
 
 
+_HF_CONFIG_KEYS = frozenset({"auto_map", "model_type", "architectures"})
+_HF_MARKER_FILES = (
+    "tokenizer_config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+)
+
+
 def _has_symlink_component(root: Path, rel: str) -> bool:
     cur = root
     for part in Path(rel).parts:
@@ -146,6 +155,35 @@ def _has_symlink_component(root: Path, rel: str) -> bool:
         if cur.is_symlink():
             return True
     return False
+
+
+def _is_safe_rel_path(root: Path, rel: str) -> bool:
+    if not rel or rel.startswith("-"):
+        return False
+    p = Path(rel)
+    if p.is_absolute() or any(part in ("", ".", "..") for part in p.parts):
+        return False
+    if _has_symlink_component(root, rel):
+        return False
+    try:
+        return (root / p).resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _is_hf_model_folder(root: Path) -> bool:
+    cfg_path = root / "config.json"
+    if cfg_path.is_symlink():
+        return False
+    if any((root / name).is_file() and not (root / name).is_symlink() for name in _HF_MARKER_FILES):
+        return True
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(read_safe_text(cfg_path, base=root))
+    except (AgentScanError, OSError, ValueError):
+        return False
+    return isinstance(data, dict) and any(k in data for k in _HF_CONFIG_KEYS)
 
 
 def _discover_mcp_configs(root: Path) -> tuple[list[tuple[str, Any]], list[dict[str, str]]]:
@@ -187,7 +225,7 @@ def audit_repo(
     include_models: bool = True,
     include_lockfiles: bool = True,
     include_mcp: bool = True,
-    include_agents: bool = True,
+    include_agents: bool | None = None,
     fail_on: str = "low",
     fail_on_coverage: bool = False,
     exclude: list[str] | None = None,
@@ -200,6 +238,10 @@ def audit_repo(
         raise AuditError(f"{root}: not a folder")
     if fail_on != "never" and fail_on not in _SEVERITY_ORDER:
         raise AuditError(f"invalid fail_on threshold: {fail_on!r}")
+
+    effective_include_agents = (
+        (include_lockfiles or include_mcp) if include_agents is None else include_agents
+    )
 
     allow: list[dict[str, str]] = []
     ack: list[dict[str, str]] = []
@@ -220,7 +262,7 @@ def audit_repo(
         model_count, model_findings = _audit_models(root, list(exclude or ()))
         counts["models"] = model_count
         findings.extend(model_findings)
-        if bkt_hf.is_model_folder(root):
+        if _is_hf_model_folder(root):
             try:
                 hf_result = bkt_hf.scan_folder(root)
                 hf_result.path = ""
@@ -228,7 +270,7 @@ def audit_repo(
             except (OSError, ValueError) as exc:
                 skipped.append({"target": ".", "category": "hf", "reason": str(exc)})
 
-    if include_agents:
+    if effective_include_agents:
         agent_findings, agent_count = scan_agent_files(root, offline=offline)
         counts["agent_files"] = agent_count
         findings.extend(agent_findings)
@@ -245,6 +287,10 @@ def audit_repo(
         if Path(rel).name in bkt_lock.NUGET_LOCKFILES:
             if _has_symlink_component(root, rel):
                 skipped.append({"target": rel, "category": "lockfile", "reason": "symlink refused"})
+            elif not _is_safe_rel_path(root, rel):
+                skipped.append(
+                    {"target": rel, "category": "lockfile", "reason": "unsafe relative path"}
+                )
             else:
                 lockfiles.append(rel)
         else:
@@ -286,13 +332,14 @@ def audit_repo(
                         for rel in lockfiles:
                             counts["lockfiles"] += 1
                             is_npm = Path(rel).name in bkt_lock.NPM_LOCKFILES
+                            is_nuget = Path(rel).name in bkt_lock.NUGET_LOCKFILES
                             res = bkt_cli._check_lockfile(
                                 root / rel,
                                 cache_dir=cache_dir,
                                 all_files=False,
                                 show_progress=False,
                                 known_malware=unheld if is_npm else known,
-                                held=held and not is_npm,
+                                held=held and not is_npm and not is_nuget,
                             )
                             findings.extend(
                                 _normalize_bkt_results("lockfile", rel, res, allow, ack)

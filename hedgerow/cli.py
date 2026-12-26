@@ -120,6 +120,8 @@ commands:
   service       install, uninstall, or inspect per-user daemon auto-start
   mcp           start unified Buckthorn, Hayward, and hedgerow_audit MCP server
   mcp-wrap      wrap a stdio MCP server with poisoning, rug-pull, and policy guards
+  mcp-proxy     proxy a Streamable HTTP or SSE MCP server with runtime guards
+  mcp-policy    create or validate pinfold.dev/mcp-guardrails/v1 MCP policy files
   config        init, show, or set hedgerow.toml configuration
   log           show recent audit events from hedgerow run
 
@@ -466,7 +468,10 @@ def _run(argv: list[str]) -> int:
 
             stack.callback(_stop_proxy)
             env.update(proxy_mod.proxy_env_vars(base_url))
-            env["YARN_NPM_REGISTRY_SERVER"] = f"{base_url.rstrip('/')}/npm/"
+            npm_url = f"{base_url.rstrip('/')}/npm/"
+            env["YARN_NPM_REGISTRY_SERVER"] = npm_url
+            env["BUN_CONFIG_REGISTRY"] = npm_url
+            env["YARN_REGISTRY"] = npm_url
 
         try:
             proc = subprocess.run(cmd, env=env, shell=False)  # noqa: S603
@@ -819,6 +824,13 @@ def _cmd_log(argv: list[str]) -> int:
         print("no audit events yet")
         return 0
     for ev in events:
+        if ev.get("event") == "block":
+            rules = ", ".join(ev.get("rule_ids") or []) or str(ev.get("verdict") or "blocked")
+            print(
+                f"{ev.get('ts', '')}  BLOCK  {ev.get('artifact', '?')}  "
+                f"verdict={ev.get('verdict', '?')}  rules={rules}"
+            )
+            continue
         counts = ev.get("counts") or {}
         blocked = (
             int(counts.get("blocked_flagged", 0))
@@ -976,6 +988,7 @@ def _cmd_agent(argv: list[str]) -> int:
     install_p.add_argument("--dry-run", action="store_true")
     uninstall_p = sub.add_parser("uninstall", help="remove agent hook config")
     uninstall_p.add_argument("agent", choices=SUPPORTED_HOOK_AGENTS)
+    uninstall_p.add_argument("--dry-run", action="store_true")
     status_p = sub.add_parser("status", help="show agent hook status")
     status_p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -985,7 +998,7 @@ def _cmd_agent(argv: list[str]) -> int:
             print(json.dumps(res, indent=2))
             return 0
         if args.action == "uninstall":
-            res = uninstall_agent_hook(args.agent)
+            res = uninstall_agent_hook(args.agent, dry_run=args.dry_run)
             print(json.dumps(res, indent=2))
             return 0
         statuses = agent_hook_status()
@@ -1012,6 +1025,7 @@ def _cmd_mcp(argv: list[str]) -> int:
 
 
 def _cmd_mcp_wrap(argv: list[str]) -> int:
+    from hedgerow.mcp_policy import PRESET_NAMES
     from hedgerow.mcp_proxy import run_mcp_wrap
 
     parser = argparse.ArgumentParser(
@@ -1022,6 +1036,7 @@ def _cmd_mcp_wrap(argv: list[str]) -> int:
     parser.add_argument("--mode", choices=("block", "warn"), default="block")
     parser.add_argument("--pin-file", type=Path, default=None)
     parser.add_argument("--policy", type=Path, default=None, help="Pinfold guardrails policy file")
+    parser.add_argument("--preset", choices=PRESET_NAMES, default=None, help="built-in preset")
     parser.add_argument("--reset-pins", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="server command after --")
     args = parser.parse_args(argv)
@@ -1038,11 +1053,115 @@ def _cmd_mcp_wrap(argv: list[str]) -> int:
             mode=args.mode,
             pin_file=args.pin_file,
             policy_path=args.policy,
+            preset=args.preset,
             reset_pins=args.reset_pins,
         )
     except (ConfigError, OSError, ValueError) as exc:
         print(f"hedgerow mcp-wrap: {exc}", file=sys.stderr)
         return 2
+
+
+def _cmd_mcp_proxy(argv: list[str]) -> int:
+    from hedgerow.mcp_http_proxy import run_mcp_http_proxy
+    from hedgerow.mcp_policy import PRESET_NAMES
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow mcp-proxy",
+        description="Proxy a Streamable HTTP or SSE MCP server on loopback with runtime guards.",
+    )
+    parser.add_argument("--upstream", required=True, help="upstream http(s) MCP server URL")
+    parser.add_argument("--host", default="127.0.0.1", help="loopback bind host")
+    parser.add_argument("--port", type=int, default=0, help="loopback bind port (0 for random)")
+    parser.add_argument("--name", dest="server_name", default=None, help="logical server name")
+    parser.add_argument("--mode", choices=("block", "warn"), default="block")
+    parser.add_argument("--pin-file", type=Path, default=None)
+    parser.add_argument("--policy", type=Path, default=None, help="Pinfold guardrails policy file")
+    parser.add_argument("--preset", choices=PRESET_NAMES, default=None, help="built-in preset")
+    parser.add_argument(
+        "--allow-private-upstream",
+        action="store_true",
+        help="allow loopback or private upstream MCP hosts",
+    )
+    parser.add_argument("--reset-pins", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        return run_mcp_http_proxy(
+            args.upstream,
+            host=args.host,
+            port=args.port,
+            server_name=args.server_name,
+            mode=args.mode,
+            pin_file=args.pin_file,
+            policy_path=args.policy,
+            preset=args.preset,
+            allow_private_upstream=args.allow_private_upstream,
+            reset_pins=args.reset_pins,
+        )
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow mcp-proxy: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_mcp_policy(argv: list[str]) -> int:
+    from hedgerow.mcp_policy import PRESET_NAMES, starter_policy_json, validate_policy_file
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow mcp-policy",
+        description="Create or validate pinfold.dev/mcp-guardrails/v1 policy files.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    init_p = sub.add_parser("init", help="write or print a starter policy file")
+    init_p.add_argument("--profile", choices=PRESET_NAMES, default="balanced")
+    init_p.add_argument("--output", type=Path, default=None)
+    init_p.add_argument("--force", action="store_true")
+
+    check_p = sub.add_parser("check", help="validate an MCP policy YAML/JSON file")
+    check_p.add_argument("path", type=Path)
+    check_p.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "init":
+            content = starter_policy_json(args.profile)
+            if args.output is None:
+                print(content, end="" if content.endswith("\n") else "\n")
+            else:
+                write_private_text(args.output, content, force=args.force, mode=0o600)
+                print(f"wrote {args.output}")
+            return 0
+        summary = validate_policy_file(args.path)
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow mcp-policy {args.action}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    print(
+        f"ok: schema={summary.get('schema')} profile={summary.get('profile')} "
+        f"default_action={summary.get('default_action')} "
+        f"tools={summary.get('tool_rules')} servers={summary.get('server_rules')} "
+        f"trifecta={summary.get('trifecta_enabled')}"
+    )
+    return 0
+
+
+def _cmd_hook(argv: list[str]) -> int:
+    if argv and argv[0] == "antigravity":
+        from hedgerow.agent_scan import evaluate_antigravity_hook
+
+        try:
+            raw = sys.stdin.read(1024 * 1024)
+            payload = json.loads(raw) if raw.strip() else {}
+            if not isinstance(payload, dict):
+                payload = {}
+        except (OSError, ValueError):
+            print(json.dumps({"decision": "deny", "reason": "invalid hook JSON payload"}))
+            return 0
+        print(json.dumps(evaluate_antigravity_hook(payload)))
+        return 0
+    from buckthorn.cli import main as buckthorn_main
+
+    return buckthorn_main(["hook", *argv])
 
 
 def _cmd_audit(argv: list[str]) -> int:
@@ -1081,7 +1200,15 @@ def _cmd_audit(argv: list[str]) -> int:
             allowlist_path = cfg.proxy.effective_allowlist(use_default=not cfg.no_config)
             report = audit_host(offline=args.offline, allowlist_path=allowlist_path)
             findings = report.get("findings") or []
-            rc = 1 if any(not f.get("coverage_gap") for f in findings) else 0
+            sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+            threshold = -1 if args.fail_on == "never" else sev_order[args.fail_on]
+            fails_threshold = any(
+                (not f.get("coverage_gap"))
+                and sev_order.get(str(f.get("severity", "info")).lower(), 9) <= threshold
+                for f in findings
+            )
+            has_gap = any(bool(f.get("coverage_gap")) for f in findings)
+            rc = 1 if (fails_threshold or (args.fail_on_coverage and has_gap)) else 0
             if args.format == "text":
                 counts = report.get("counts") or {}
                 lines = [
@@ -1203,11 +1330,29 @@ def _cmd_allow(argv: list[str]) -> int:
             if args.json:
                 print(json.dumps(ev, indent=2))
             else:
-                rules = ", ".join(ev.get("rule_ids") or []) or ev.get("verdict", "")
+                rules_list = list(ev.get("rule_ids") or [])
+                rules = ", ".join(rules_list) or str(ev.get("verdict") or "")
+                artifact = str(ev.get("artifact") or "?")
+                eco = str(ev.get("ecosystem") or "")
+                sha = str(ev.get("sha256") or "")
                 print(
-                    f"{ev.get('ts', '')}  {ev.get('artifact', '?')}  "
-                    f"verdict={ev.get('verdict', '?')}  rules={rules}"
+                    f"{ev.get('ts', '')}  {artifact}  "
+                    f"ecosystem={eco or '?'}  verdict={ev.get('verdict', '?')}  "
+                    f"rules={rules}" + (f"  sha256={sha}" if sha else "")
                 )
+                first_rule = rules_list[0] if rules_list else "<RULE_ID>"
+                if ev.get("verdict") == "not_verified" and sha:
+                    print(
+                        f"suggest: hedgerow allow ack --rule {first_rule} "
+                        f"--package {artifact} --version <VERSION> --sha256 {sha} "
+                        '--reason "reviewed" --expires 7d'
+                    )
+                else:
+                    eco_flag = f" --ecosystem {eco}" if eco else ""
+                    print(
+                        f"suggest: hedgerow allow add --rule {first_rule} "
+                        f'--package {artifact}{eco_flag} --reason "reviewed" --expires 7d'
+                    )
             return 0
         if args.action == "add":
             expires_at = parse_expires(args.expires)
@@ -1356,6 +1501,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mcp(rest)
     if head == "mcp-wrap":
         return _cmd_mcp_wrap(rest)
+    if head == "mcp-proxy":
+        return _cmd_mcp_proxy(rest)
+    if head == "mcp-policy":
+        return _cmd_mcp_policy(rest)
+    if head == "hook":
+        return _cmd_hook(rest)
     if head == "config":
         return _cmd_config(rest)
     if head == "log":

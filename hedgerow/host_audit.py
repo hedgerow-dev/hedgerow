@@ -29,6 +29,7 @@ from hedgerow.agent_scan import (
     scan_agent_file,
 )
 from hedgerow.allow import filter_expired_entries
+from hedgerow.config import ConfigError
 
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _MAX_EXTENSION_FILE_BYTES = 2 * 1024 * 1024
@@ -45,13 +46,59 @@ _EXTENSION_SCAN_SUFFIXES = (
     ".cmd",
     ".vbs",
 )
-_GLOBAL_AGENT_ROOTS = (
-    ".claude",
-    ".codex",
-    ".gemini",
-    ".config/opencode",
-    ".cursor",
-    ".codeium/windsurf",
+_PRUNED_DIRS = frozenset(
+    {
+        "node_modules",
+        ".git",
+        "__pycache__",
+        "extensions",
+        "cache",
+        "logs",
+        ".tmp",
+        "tmp",
+        "marketplaces",
+        "worktrees",
+        "brain",
+        "conversations",
+        "builtin",
+        "backups",
+        "file-history",
+        "sessions",
+        "session-env",
+        "shell-snapshots",
+        "paste-cache",
+        "plans",
+        "projects",
+        "plugin_data",
+        "sidecar_data",
+        "media_cas",
+        "telemetry",
+        "crashes",
+        "plugins",
+    }
+)
+_GLOBAL_AGENT_FILES = (
+    ".claude/CLAUDE.md",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".codex/AGENTS.md",
+    ".gemini/GEMINI.md",
+    ".gemini/hooks.json",
+    ".gemini/config/hooks.json",
+    ".config/opencode/AGENTS.md",
+    ".config/opencode/opencode.json",
+    ".config/opencode/opencode.jsonc",
+    ".cursor/.cursorrules",
+)
+_GLOBAL_AGENT_DIRS = (
+    ".claude/skills",
+    ".claude/scheduled-tasks",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".config/opencode/skills",
+    ".cursor/rules",
+    ".cursor/skills",
+    ".codeium/windsurf/rules",
 )
 _GLOBAL_AGENT_FILENAMES = frozenset(
     {
@@ -64,6 +111,7 @@ _GLOBAL_AGENT_FILENAMES = frozenset(
         "settings.local.json",
         "hooks.json",
         "opencode.json",
+        "opencode.jsonc",
     }
 )
 _EXTENSION_ROOTS = (
@@ -316,8 +364,32 @@ def _audit_global_agent_files(
     findings: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     seen_paths: set[str] = set()
+    home_resolved = home.resolve()
 
-    for rel_root_str in _GLOBAL_AGENT_ROOTS:
+    for rel_str in _GLOBAL_AGENT_FILES:
+        rel_path = Path(rel_str)
+        label = "~/" + rel_path.as_posix()
+        if has_symlink_component(home, rel_path):
+            skipped.append({"target": label, "category": "agent", "reason": "symlink refused"})
+            continue
+        candidate = home / rel_path
+        if not candidate.is_file():
+            continue
+        if label in seen_paths:
+            continue
+        seen_paths.add(label)
+        try:
+            if not candidate.resolve().is_relative_to(home_resolved):
+                skipped.append({"target": label, "category": "agent", "reason": "outside root"})
+                continue
+            hits = scan_agent_file(candidate, label=label)
+        except (AgentScanError, OSError, ValueError) as exc:
+            skipped.append({"target": label, "category": "agent", "reason": str(exc)})
+            continue
+        scanned.append(label)
+        findings.extend(hits)
+
+    for rel_root_str in _GLOBAL_AGENT_DIRS:
         rel_root = Path(rel_root_str)
         if has_symlink_component(home, rel_root):
             skipped.append(
@@ -334,10 +406,7 @@ def _audit_global_agent_files(
         root_resolved = root_dir.resolve()
         for folder, dirs, files in os.walk(root_dir, followlinks=False):
             dirs[:] = sorted(
-                d
-                for d in dirs
-                if d not in ("node_modules", ".git", "__pycache__", "extensions", "cache", "logs")
-                and not (Path(folder) / d).is_symlink()
+                d for d in dirs if d not in _PRUNED_DIRS and not (Path(folder) / d).is_symlink()
             )
             folder_path = Path(folder)
             for name in sorted(files):
@@ -447,9 +516,12 @@ def _audit_extensions(
                 continue
             if entry.is_file() and entry.suffix.lower() == ".vsix":
                 try:
-                    members, read_findings = bkt_scan.read_archive(entry)
+                    raw = read_safe_bytes(
+                        entry, max_bytes=_MAX_EXTENSION_TOTAL_BYTES, base=ext_root
+                    )
+                    members, read_findings = bkt_scan.read_archive(entry, data=raw)
                     vsix_findings = bkt_vsix.scan_vsix(members, read_findings)
-                except (OSError, ValueError) as exc:
+                except (AgentScanError, OSError, ValueError) as exc:
                     skipped.append({"target": label, "category": "extension", "reason": str(exc)})
                     continue
                 scanned.append(label)
@@ -484,8 +556,8 @@ def _audit_extensions(
     return scanned, findings, skipped
 
 
-def _read_magic_4(path: Path) -> bytes:
-    """Safely read only the first 4 bytes of a regular non-symlink file."""
+def _read_magic_4_and_id(path: Path) -> tuple[bytes, tuple[int, int]]:
+    """Safely read first 4 bytes and (st_dev, st_ino) of a regular non-symlink file."""
     if path.is_symlink():
         raise AgentScanError(f"refusing symlink: {path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -499,9 +571,17 @@ def _read_magic_4(path: Path) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise AgentScanError(f"not a regular file: {path}")
-        return os.read(fd, 4)
+        return os.read(fd, 4), (st.st_dev, st.st_ino)
     finally:
         os.close(fd)
+
+
+def _matches_file_id(path: Path, expected_id: tuple[int, int]) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == expected_id
 
 
 def _audit_ollama_blobs(
@@ -537,18 +617,28 @@ def _audit_ollama_blobs(
             skipped.append({"target": label, "category": "ollama", "reason": "symlink refused"})
             continue
         try:
-            magic = _read_magic_4(entry)
+            magic, file_id = _read_magic_4_and_id(entry)
         except (AgentScanError, OSError) as exc:
             skipped.append({"target": label, "category": "ollama", "reason": str(exc)})
             continue
         if magic != _GGUF_MAGIC:
             continue
-        scanned.append(label)
+        if not _matches_file_id(entry, file_id):
+            skipped.append(
+                {"target": label, "category": "ollama", "reason": "file changed during scan"}
+            )
+            continue
         try:
             hits = scanner.scan_file(entry, _as_suffix=".gguf")
         except (OSError, ValueError) as exc:
             skipped.append({"target": label, "category": "ollama", "reason": str(exc)})
             continue
+        if not _matches_file_id(entry, file_id):
+            skipped.append(
+                {"target": label, "category": "ollama", "reason": "file changed during scan"}
+            )
+            continue
+        scanned.append(label)
         for f in hits:
             evidence: dict[str, Any] = {}
             conf = getattr(f, "confidence", None)
@@ -592,7 +682,10 @@ def audit_host(
     allow: list[dict[str, str]] = []
     ack: list[dict[str, str]] = []
     if allowlist_path is not None:
-        allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
+        try:
+            allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
+        except bkt_cli.InputError as exc:
+            raise ConfigError(str(exc)) from exc
         allow = filter_expired_entries(allow)
         ack = filter_expired_entries(ack)
 

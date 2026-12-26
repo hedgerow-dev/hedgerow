@@ -4,34 +4,58 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from hedgerow import config
 from hedgerow.config import MODE_CHOICES, ConfigError
+from hedgerow.mcp_policy import (
+    ERR_POLICY_DENIED,
+    PINFOLD_API_VERSION,
+    GuardrailPolicy,
+    PolicyDecision,
+    SessionPolicyState,
+    assert_no_symlink,
+    builtin_policy,
+    detect_invisible_unicode,
+    load_guardrail_policy,
+    normalize_for_scan,
+)
+
+__all__ = [
+    "ERR_INVALID_REQUEST",
+    "ERR_PARSE",
+    "ERR_POLICY_DENIED",
+    "ERR_TOOL_BLOCKED",
+    "MAX_LINE_BYTES",
+    "PINFOLD_API_VERSION",
+    "GuardrailPolicy",
+    "McpProxyGuard",
+    "canonical_tool_hash",
+    "load_guardrail_policy",
+    "run_mcp_wrap",
+    "scan_tool_poisoning",
+]
 
 MAX_LINE_BYTES = 1024 * 1024
-_MAX_POLICY_BYTES = 256 * 1024
 _MAX_PIN_BYTES = 2 * 1024 * 1024
 _MAX_SCAN_DEPTH = 32
 _MAX_SCAN_STRINGS = 1000
-_MAX_PENDING_LIST_IDS = 1024
-
-PINFOLD_API_VERSION = "pinfold.dev/mcp-guardrails/v1"
+_MAX_SCAN_CHARS = 256 * 1024
+_MAX_PENDING_IDS = 1024
+_CHILD_EOF_GRACE_SECONDS = 2.0
 
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
 ERR_TOOL_BLOCKED = -32001
-ERR_POLICY_DENIED = -32002
-
-_ZERO_WIDTH_RUN_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]{2,}")
-_ZERO_WIDTH_STRIP_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]+")
 
 _PROMPT_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -83,369 +107,96 @@ _EXFIL_VERB_RE = re.compile(
     re.I,
 )
 
-_TOP_POLICY_KEYS = frozenset({"apiVersion", "kind", "metadata", "spec"})
-_SPEC_KEYS = frozenset({"mode", "allowTools", "allow_tools", "denyTools", "deny_tools", "servers"})
+
+def _is_valid_rpc_id(raw_id: Any) -> bool:
+    return isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+
+
+def _rpc_id_key(raw_id: str | int) -> tuple[type, str | int]:
+    return (type(raw_id), raw_id)
+
+
+def _bounded_put(store: OrderedDict[Any, Any], key: Any, value: Any) -> None:
+    if key in store:
+        store.move_to_end(key)
+        store[key] = value
+        return
+    while len(store) >= _MAX_PENDING_IDS:
+        store.popitem(last=False)
+    store[key] = value
 
 
 def canonical_tool_hash(tool: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 hash of a tool's name, description, and inputSchema."""
-    payload = {
-        "name": tool.get("name", ""),
-        "description": tool.get("description", ""),
-        "inputSchema": tool.get("inputSchema", {}),
-    }
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Compute canonical SHA-256 hash over the entire normalized tool dict."""
+    encoded = json.dumps(tool, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _collect_strings(value: Any, out: list[str], depth: int) -> None:
-    if depth > _MAX_SCAN_DEPTH or len(out) >= _MAX_SCAN_STRINGS:
-        return
-    if isinstance(value, str):
-        out.append(value)
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            if len(out) >= _MAX_SCAN_STRINGS:
-                return
-            if isinstance(k, str):
-                out.append(k)
-            _collect_strings(v, out, depth + 1)
-    elif isinstance(value, list):
-        for item in value:
-            if len(out) >= _MAX_SCAN_STRINGS:
-                return
-            _collect_strings(item, out, depth + 1)
+def _collect_strings(value: Any) -> tuple[list[str], bool]:
+    out: list[str] = []
+    total_chars = 0
+    truncated = False
 
+    def walk(node: Any, depth: int) -> None:
+        nonlocal total_chars, truncated
+        if truncated:
+            return
+        if depth > _MAX_SCAN_DEPTH:
+            truncated = True
+            return
+        if isinstance(node, str):
+            if len(out) >= _MAX_SCAN_STRINGS or total_chars + len(node) > _MAX_SCAN_CHARS:
+                truncated = True
+                return
+            out.append(node)
+            total_chars += len(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if truncated:
+                    return
+                if isinstance(k, str):
+                    if len(out) >= _MAX_SCAN_STRINGS or total_chars + len(k) > _MAX_SCAN_CHARS:
+                        truncated = True
+                        return
+                    out.append(k)
+                    total_chars += len(k)
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                if truncated:
+                    return
+                walk(item, depth + 1)
 
-def _has_invisible_unicode(text: str) -> list[str]:
-    reasons: list[str] = []
-    for ch in text:
-        cp = ord(ch)
-        if 0xE0000 <= cp <= 0xE007F:
-            reasons.append("invisible_unicode:tag_block")
-            break
-    for ch in text:
-        cp = ord(ch)
-        if (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069):
-            reasons.append("invisible_unicode:bidi_control")
-            break
-    if _ZERO_WIDTH_RUN_RE.search(text):
-        reasons.append("invisible_unicode:zero_width_run")
-    return reasons
+    walk(value, 0)
+    return out, truncated
 
 
 def scan_tool_poisoning(tool: dict[str, Any]) -> list[str]:
-    """Scan a tool's description and inputSchema strings for poisoning cues."""
-    collected: list[str] = []
-    description = tool.get("description")
-    if isinstance(description, str):
-        collected.append(description)
-    if "inputSchema" in tool:
-        _collect_strings(tool["inputSchema"], collected, 0)
-
-    if not collected:
-        return []
-
+    """Scan an entire tool dict for invisible Unicode, poisoning cues, or cap truncation."""
+    collected, truncated = _collect_strings(tool)
     findings: set[str] = set()
-    normalized_parts: list[str] = []
-    for text in collected:
-        findings.update(_has_invisible_unicode(text))
-        normalized_parts.append(_ZERO_WIDTH_STRIP_RE.sub("", text))
+    if truncated:
+        findings.add("schema_limit:scan_truncated")
 
-    combined = "\n".join(normalized_parts)
-    for code, pattern in _PROMPT_OVERRIDE_PATTERNS:
-        if pattern.search(combined):
-            findings.add(code)
+    if collected:
+        normalized_parts: list[str] = []
+        for text in collected:
+            findings.update(detect_invisible_unicode(text))
+            normalized_parts.append(normalize_for_scan(text))
 
-    if _EXFIL_VERB_RE.search(combined):
-        for label, pattern in _SENSITIVE_TARGET_PATTERNS:
+        combined = "\n".join(normalized_parts)
+        for code, pattern in _PROMPT_OVERRIDE_PATTERNS:
             if pattern.search(combined):
-                findings.add(f"secret_exfiltration:{label}")
+                findings.add(code)
+
+        if _EXFIL_VERB_RE.search(combined):
+            for label, pattern in _SENSITIVE_TARGET_PATTERNS:
+                if pattern.search(combined):
+                    findings.add(f"secret_exfiltration:{label}")
 
     return sorted(findings)
-
-
-@dataclass(frozen=True)
-class ServerPolicyRule:
-    mode: str | None = None
-    allow_tools: frozenset[str] | None = None
-    deny_tools: frozenset[str] = field(default_factory=frozenset)
-
-
-@dataclass(frozen=True)
-class GuardrailPolicy:
-    api_version: str
-    mode: str | None = None
-    allow_tools: frozenset[str] | None = None
-    deny_tools: frozenset[str] = field(default_factory=frozenset)
-    servers: dict[str, ServerPolicyRule] = field(default_factory=dict)
-
-    def effective_mode(self, server_name: str, default_mode: str) -> str:
-        srv = self.servers.get(server_name)
-        if srv is not None and srv.mode is not None:
-            return srv.mode
-        if self.mode is not None:
-            return self.mode
-        return default_mode
-
-    def is_tool_allowed(self, server_name: str, tool_name: str) -> tuple[bool, str | None]:
-        srv = self.servers.get(server_name)
-        if srv is not None:
-            if tool_name in srv.deny_tools:
-                return False, f"denied for server {server_name!r}"
-            if srv.allow_tools is not None and tool_name not in srv.allow_tools:
-                return False, f"not in allowlist for server {server_name!r}"
-        if tool_name in self.deny_tools:
-            return False, "denied by global policy"
-        if self.allow_tools is not None and tool_name not in self.allow_tools:
-            return False, "not in global allowlist"
-        return True, None
-
-
-def _parse_yaml_scalar(raw: str) -> Any:
-    text = raw.strip()
-    if not text or text in ("null", "Null", "NULL", "~"):
-        return None
-    if text in ("true", "True", "TRUE"):
-        return True
-    if text in ("false", "False", "FALSE"):
-        return False
-    if (text.startswith('"') and text.endswith('"')) or (
-        text.startswith("'") and text.endswith("'")
-    ):
-        if len(text) < 2:
-            raise ValueError(f"invalid quoted scalar: {text!r}")
-        if text[0] == '"':
-            return json.loads(text)
-        return text[1:-1].replace("''", "'")
-    if text.startswith("[") and text.endswith("]"):
-        inner = text[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_yaml_scalar(part) for part in inner.split(",")]
-    return text
-
-
-def _strip_yaml_comment(line: str) -> str:
-    in_quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if in_quote == '"' and ch == "\\":
-            escaped = True
-            continue
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx]
-    return line
-
-
-def _parse_yaml_subset(text: str) -> dict[str, Any]:
-    """Minimal strict YAML mapping/list parser for Pinfold policies when PyYAML is absent."""
-    tokens: list[tuple[int, str]] = []
-    for raw_line in text.splitlines():
-        if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip())]:
-            raise ValueError("tabs are not allowed in policy YAML indentation")
-        cleaned = _strip_yaml_comment(raw_line).rstrip()
-        if not cleaned.strip():
-            continue
-        if cleaned.strip() in ("---", "..."):
-            raise ValueError("multi-document YAML is not supported")
-        indent = len(cleaned) - len(cleaned.lstrip(" "))
-        tokens.append((indent, cleaned.strip()))
-
-    if not tokens:
-        raise ValueError("empty policy file")
-
-    def parse_block(index: int, expected_indent: int) -> tuple[Any, int]:
-        if tokens[index][1].startswith("- "):
-            items: list[Any] = []
-            while index < len(tokens):
-                ind, content = tokens[index]
-                if ind < expected_indent:
-                    break
-                if ind != expected_indent or not content.startswith("- "):
-                    raise ValueError(f"invalid YAML list indentation at: {content!r}")
-                items.append(_parse_yaml_scalar(content[2:]))
-                index += 1
-            return items, index
-
-        mapping: dict[str, Any] = {}
-        while index < len(tokens):
-            ind, content = tokens[index]
-            if ind < expected_indent:
-                break
-            if ind != expected_indent:
-                raise ValueError(f"invalid YAML mapping indentation at: {content!r}")
-            if ":" not in content:
-                raise ValueError(f"expected key: value line, got: {content!r}")
-            key, rest = content.split(":", 1)
-            key = key.strip()
-            if not key:
-                raise ValueError(f"empty YAML key at: {content!r}")
-            rest = rest.strip()
-            index += 1
-            if rest:
-                mapping[key] = _parse_yaml_scalar(rest)
-            elif index < len(tokens) and tokens[index][0] > ind:
-                nested, index = parse_block(index, tokens[index][0])
-                mapping[key] = nested
-            else:
-                mapping[key] = None
-        return mapping, index
-
-    data, next_index = parse_block(0, tokens[0][0])
-    if next_index != len(tokens):
-        raise ValueError("unexpected trailing YAML content")
-    if not isinstance(data, dict):
-        raise ValueError("policy root must be a mapping")
-    return data
-
-
-def _load_policy_mapping(path: Path, raw_text: str) -> dict[str, Any]:
-    stripped = raw_text.lstrip()
-    if path.suffix.lower() == ".json" or stripped.startswith("{"):
-        parsed = json.loads(raw_text)
-    else:
-        try:
-            import yaml  # type: ignore[import-untyped]
-        except ModuleNotFoundError:
-            parsed = _parse_yaml_subset(raw_text)
-        else:
-            parsed = yaml.safe_load(raw_text)
-    if not isinstance(parsed, dict):
-        raise ValueError("policy file must decode to a mapping object")
-    return parsed
-
-
-def _parse_tool_list(raw: Any, label: str) -> frozenset[str]:
-    if not isinstance(raw, list):
-        raise ValueError(f"{label} must be a list of tool names")
-    out: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(f"{label} entries must be non-empty strings")
-        out.add(item.strip())
-    return frozenset(out)
-
-
-def _parse_rule_table(raw: dict[str, Any], label: str) -> ServerPolicyRule:
-    unknown = sorted(set(raw) - (_SPEC_KEYS - {"servers"}))
-    if unknown:
-        raise ValueError(f"unknown key(s) in {label}: {', '.join(unknown)}")
-
-    mode: str | None = None
-    if "mode" in raw and raw["mode"] is not None:
-        raw_mode = raw["mode"]
-        if not isinstance(raw_mode, str) or raw_mode not in MODE_CHOICES:
-            raise ValueError(f"{label}.mode must be one of {', '.join(MODE_CHOICES)}")
-        mode = raw_mode
-
-    allow_tools: frozenset[str] | None = None
-    has_allow_camel = "allowTools" in raw
-    has_allow_snake = "allow_tools" in raw
-    if has_allow_camel and has_allow_snake:
-        raise ValueError(f"{label} must not define both allowTools and allow_tools")
-    if has_allow_camel or has_allow_snake:
-        key = "allowTools" if has_allow_camel else "allow_tools"
-        if raw[key] is not None:
-            allow_tools = _parse_tool_list(raw[key], f"{label}.{key}")
-
-    deny_tools: frozenset[str] = frozenset()
-    has_deny_camel = "denyTools" in raw
-    has_deny_snake = "deny_tools" in raw
-    if has_deny_camel and has_deny_snake:
-        raise ValueError(f"{label} must not define both denyTools and deny_tools")
-    if has_deny_camel or has_deny_snake:
-        key = "denyTools" if has_deny_camel else "deny_tools"
-        if raw[key] is not None:
-            deny_tools = _parse_tool_list(raw[key], f"{label}.{key}")
-
-    return ServerPolicyRule(mode=mode, allow_tools=allow_tools, deny_tools=deny_tools)
-
-
-def load_guardrail_policy(path: Path | None) -> GuardrailPolicy | None:
-    """Load and validate a `pinfold.dev/mcp-guardrails/v1` JSON or YAML policy file."""
-    if path is None:
-        return None
-    target = path.expanduser()
-    raw_bytes = config.read_regular_file_bytes(target, "mcp guardrail policy", _MAX_POLICY_BYTES)
-    try:
-        text = raw_bytes.decode("utf-8")
-        data = _load_policy_mapping(target, text)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ConfigError(f"invalid mcp guardrail policy {target}: {exc}") from exc
-
-    unknown_top = sorted(set(data) - _TOP_POLICY_KEYS)
-    if unknown_top:
-        raise ConfigError(
-            f"invalid mcp guardrail policy {target}: unknown key(s): {', '.join(unknown_top)}"
-        )
-
-    api_version = data.get("apiVersion")
-    if api_version != PINFOLD_API_VERSION:
-        raise ConfigError(
-            f"invalid mcp guardrail policy {target}: apiVersion must be {PINFOLD_API_VERSION!r}"
-        )
-
-    kind = data.get("kind")
-    if kind is not None and (not isinstance(kind, str) or not kind.strip()):
-        raise ConfigError(f"invalid mcp guardrail policy {target}: kind must be a string")
-
-    spec = data.get("spec")
-    if spec is None:
-        return GuardrailPolicy(api_version=PINFOLD_API_VERSION)
-    if not isinstance(spec, dict):
-        raise ConfigError(f"invalid mcp guardrail policy {target}: spec must be a mapping")
-
-    unknown_spec = sorted(set(spec) - _SPEC_KEYS)
-    if unknown_spec:
-        raise ConfigError(
-            f"invalid mcp guardrail policy {target}: unknown spec key(s): {', '.join(unknown_spec)}"
-        )
-
-    global_raw = {k: v for k, v in spec.items() if k != "servers"}
-    try:
-        global_rule = _parse_rule_table(global_raw, "spec")
-    except ValueError as exc:
-        raise ConfigError(f"invalid mcp guardrail policy {target}: {exc}") from exc
-
-    servers: dict[str, ServerPolicyRule] = {}
-    if "servers" in spec and spec["servers"] is not None:
-        raw_servers = spec["servers"]
-        if not isinstance(raw_servers, dict):
-            raise ConfigError(
-                f"invalid mcp guardrail policy {target}: spec.servers must be a mapping"
-            )
-        for srv_name, srv_cfg in raw_servers.items():
-            if not isinstance(srv_name, str) or not srv_name.strip():
-                raise ConfigError(
-                    f"invalid mcp guardrail policy {target}: spec.servers keys must be strings"
-                )
-            if not isinstance(srv_cfg, dict):
-                raise ConfigError(
-                    f"invalid mcp guardrail policy {target}: "
-                    f"spec.servers[{srv_name!r}] must be a mapping"
-                )
-            try:
-                servers[srv_name] = _parse_rule_table(srv_cfg, f"spec.servers.{srv_name}")
-            except ValueError as exc:
-                raise ConfigError(f"invalid mcp guardrail policy {target}: {exc}") from exc
-
-    return GuardrailPolicy(
-        api_version=PINFOLD_API_VERSION,
-        mode=global_rule.mode,
-        allow_tools=global_rule.allow_tools,
-        deny_tools=global_rule.deny_tools,
-        servers=servers,
-    )
 
 
 def _default_pin_file(server_name: str) -> Path:
@@ -463,7 +214,7 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 
 class McpProxyGuard:
-    """Stateful MCP tool-pinning, poisoning, and policy guard for stdio proxying."""
+    """Stateful MCP tool-pinning, poisoning, and policy guard for stdio and HTTP proxying."""
 
     def __init__(
         self,
@@ -472,17 +223,41 @@ class McpProxyGuard:
         pin_file: Path | None = None,
         policy_path: Path | None = None,
         audit_path: Path | None = None,
+        preset: str | None = None,
+        base_env: Mapping[str, str] | None = None,
     ) -> None:
         if not server_name or not server_name.strip():
             raise ValueError("server_name must not be empty")
         if mode not in MODE_CHOICES:
             raise ValueError(f"mode must be one of {', '.join(MODE_CHOICES)}")
+        if policy_path is not None and preset is not None:
+            raise ValueError("specify at most one of policy_path or preset")
 
         self.server_name = server_name.strip()
-        self.policy = load_guardrail_policy(policy_path)
-        self.mode = (
-            self.policy.effective_mode(self.server_name, mode) if self.policy is not None else mode
+        if preset is not None:
+            self.policy: GuardrailPolicy | None = builtin_policy(preset)
+            self.mode = self.policy.effective_mode(self.server_name, mode)
+            mode_override: str | None = None
+        else:
+            self.policy = load_guardrail_policy(policy_path)
+            self.mode = (
+                self.policy.effective_mode(self.server_name, mode)
+                if self.policy is not None
+                else mode
+            )
+            mode_override = self.mode if self.policy is not None else None
+
+        self._session_policy: SessionPolicyState | None = (
+            SessionPolicyState(
+                self.policy,
+                self.server_name,
+                mode_override=mode_override,
+                base_env=base_env,
+            )
+            if self.policy is not None
+            else None
         )
+
         self.pin_file = (
             pin_file.expanduser() if pin_file is not None else _default_pin_file(self.server_name)
         )
@@ -492,16 +267,51 @@ class McpProxyGuard:
             else config.state_dir() / "audit.jsonl"
         )
 
-        if self.pin_file.is_symlink():
-            raise ConfigError(f"refusing symlink pin file: {self.pin_file}")
-        if self.audit_path.is_symlink():
-            raise ConfigError(f"refusing symlink audit log: {self.audit_path}")
+        assert_no_symlink(self.pin_file, "pin file")
+        assert_no_symlink(self.audit_path, "audit log")
 
         self._lock = threading.Lock()
         self._persisted_pins: dict[str, str] = self._load_pins()
         self._session_pins: dict[str, str] = {}
         self._blocked_tools: dict[str, str] = {}
-        self._pending_list_ids: set[str | int] = set()
+        self._pending_list_ids: OrderedDict[tuple[type, str | int], bool] = OrderedDict()
+        self._pending_call_ids: OrderedDict[tuple[type, str | int], str] = OrderedDict()
+
+    def child_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Return child process environment with protected vars stripped if policy requests it."""
+        if self._session_policy is None:
+            return dict(base_env if base_env is not None else os.environ)
+        return self._session_policy.child_env_for_policy(base_env)
+
+    def check_server_target(
+        self,
+        upstream_url: str | None,
+        *,
+        has_auth: bool = False,
+    ) -> PolicyDecision:
+        """Check upstream MCP server URL, pinned_host, auth requirement, and egress rules."""
+        if self._session_policy is None:
+            return PolicyDecision(allowed=True, action="allow")
+        decision = self._session_policy.check_server_target(
+            self.server_name,
+            upstream_url,
+            has_auth=has_auth,
+        )
+        if not decision.allowed or decision.audit_tags:
+            with self._lock:
+                self._audit(
+                    {
+                        "event": "mcp_server_policy_denied"
+                        if not decision.allowed
+                        else "mcp_server_policy_audit",
+                        "action": "blocked" if not decision.allowed else "warned",
+                        "reasons": [decision.reason]
+                        if decision.reason
+                        else list(decision.audit_tags),
+                        "tags": list(decision.audit_tags),
+                    }
+                )
+        return decision
 
     def _load_pins(self) -> dict[str, str]:
         if not self.pin_file.exists():
@@ -526,6 +336,7 @@ class McpProxyGuard:
         return pins
 
     def _save_pins(self) -> None:
+        assert_no_symlink(self.pin_file, "pin file")
         payload = {
             "schema_version": 1,
             "server": self.server_name,
@@ -536,15 +347,17 @@ class McpProxyGuard:
     def reset_pins(self) -> None:
         """Delete the persisted pin file (refusing symlinks) and clear session state."""
         with self._lock:
-            if self.pin_file.is_symlink():
-                raise ConfigError(f"refusing symlink pin file: {self.pin_file}")
+            assert_no_symlink(self.pin_file, "pin file")
             if self.pin_file.exists():
                 self.pin_file.unlink()
             self._persisted_pins.clear()
             self._session_pins.clear()
             self._blocked_tools.clear()
+            self._pending_list_ids.clear()
+            self._pending_call_ids.clear()
 
     def _audit(self, event: dict[str, Any]) -> None:
+        assert_no_symlink(self.audit_path, "audit log")
         record = {
             "ts": int(time.time()),
             "source": "mcp_proxy",
@@ -555,24 +368,34 @@ class McpProxyGuard:
         config.append_audit_event(self.audit_path, record)
 
     def inspect_client_message(
-        self, msg: dict[str, Any]
+        self, msg: Any
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Inspect a client-to-server JSON-RPC message.
 
         Returns `(forward_msg, synthetic_error_response)`.
         """
+        if isinstance(msg, list):
+            return None, _jsonrpc_error(
+                None,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC batch arrays are not supported",
+            )
         if not isinstance(msg, dict):
-            return msg, None
+            return None, _jsonrpc_error(
+                None,
+                ERR_INVALID_REQUEST,
+                "request must be a JSON object",
+            )
 
         method = msg.get("method")
         has_id = "id" in msg
         req_id = msg.get("id")
+        if has_id and not _is_valid_rpc_id(req_id):
+            return None, _jsonrpc_error(None, ERR_INVALID_REQUEST, "invalid request id")
 
         with self._lock:
-            if method == "tools/list" and has_id and isinstance(req_id, (str, int)):
-                if len(self._pending_list_ids) >= _MAX_PENDING_LIST_IDS:
-                    self._pending_list_ids.clear()
-                self._pending_list_ids.add(req_id)
+            if method == "tools/list" and has_id and _is_valid_rpc_id(req_id):
+                _bounded_put(self._pending_list_ids, _rpc_id_key(req_id), True)
                 return msg, None
 
             if method != "tools/call":
@@ -582,25 +405,7 @@ class McpProxyGuard:
             tool_name = params.get("name") if isinstance(params, dict) else None
             if not isinstance(tool_name, str):
                 return msg, None
-
-            if self.policy is not None:
-                allowed, reason = self.policy.is_tool_allowed(self.server_name, tool_name)
-                if not allowed:
-                    self._audit(
-                        {
-                            "event": "mcp_policy_denied",
-                            "action": "blocked",
-                            "tool": tool_name,
-                            "reasons": [reason or "denied by policy"],
-                        }
-                    )
-                    if not has_id:
-                        return None, None
-                    return None, _jsonrpc_error(
-                        req_id,
-                        ERR_POLICY_DENIED,
-                        f"tool {tool_name!r} denied by guardrail policy: {reason}",
-                    )
+            arguments = params.get("arguments") if isinstance(params, dict) else None
 
             if self.mode == "block" and tool_name in self._blocked_tools:
                 reason = self._blocked_tools[tool_name]
@@ -620,93 +425,204 @@ class McpProxyGuard:
                     f"tool {tool_name!r} blocked by hedgerow mcp guard: {reason}",
                 )
 
+            if self.mode == "block" and self._session_pins and tool_name not in self._session_pins:
+                reason = "unlisted_tool:not_in_pinned_tools"
+                self._audit(
+                    {
+                        "event": "mcp_tool_blocked",
+                        "action": "blocked",
+                        "tool": tool_name,
+                        "reasons": [reason],
+                    }
+                )
+                if not has_id:
+                    return None, None
+                return None, _jsonrpc_error(
+                    req_id,
+                    ERR_TOOL_BLOCKED,
+                    f"tool {tool_name!r} blocked by hedgerow mcp guard: {reason}",
+                )
+
+            if self._session_policy is not None:
+                decision = self._session_policy.evaluate_tool_call(tool_name, arguments)
+                if not decision.allowed:
+                    self._audit(
+                        {
+                            "event": "mcp_policy_denied",
+                            "action": "blocked",
+                            "tool": tool_name,
+                            "reasons": [decision.reason or "denied by policy"],
+                            "tags": list(decision.audit_tags),
+                        }
+                    )
+                    if not has_id:
+                        return None, None
+                    return None, _jsonrpc_error(
+                        req_id,
+                        decision.code,
+                        f"tool {tool_name!r} denied by guardrail policy: {decision.reason}",
+                    )
+                if decision.audit_tags:
+                    self._audit(
+                        {
+                            "event": "mcp_policy_audit",
+                            "action": "warned",
+                            "tool": tool_name,
+                            "reasons": [decision.reason]
+                            if decision.reason
+                            else list(decision.audit_tags),
+                            "tags": list(decision.audit_tags),
+                        }
+                    )
+
+            if has_id and _is_valid_rpc_id(req_id):
+                _bounded_put(self._pending_call_ids, _rpc_id_key(req_id), tool_name)
+
             return msg, None
 
-    def inspect_server_message(self, msg: dict[str, Any]) -> dict[str, Any]:
-        """Inspect a server-to-client JSON-RPC message and guard `tools/list` responses."""
+    def inspect_server_message(self, msg: Any) -> dict[str, Any]:
+        """Inspect a server-to-client JSON-RPC message and guard tool lists and responses."""
+        if isinstance(msg, list):
+            return _jsonrpc_error(
+                None,
+                ERR_INVALID_REQUEST,
+                "JSON-RPC batch arrays are not supported",
+            )
         if not isinstance(msg, dict):
+            return _jsonrpc_error(
+                None,
+                ERR_INVALID_REQUEST,
+                "server message must be a JSON object",
+            )
+
+        if msg.get("method") == "notifications/tools/list_changed":
+            with self._lock:
+                self._audit(
+                    {
+                        "event": "mcp_tools_list_changed",
+                        "action": "notified",
+                        "reasons": ["server announced tools/list_changed"],
+                    }
+                )
             return msg
+
+        has_id = "id" in msg
+        resp_id = msg.get("id")
+        valid_id = has_id and _is_valid_rpc_id(resp_id)
+        id_key = _rpc_id_key(resp_id) if valid_id else None
 
         result = msg.get("result")
         if not isinstance(result, dict):
+            if id_key is not None:
+                with self._lock:
+                    self._pending_list_ids.pop(id_key, None)
+                    self._pending_call_ids.pop(id_key, None)
             return msg
+
         tools = result.get("tools")
-        if not isinstance(tools, list):
-            return msg
-
-        resp_id = msg.get("id")
-        with self._lock:
-            is_tracked = isinstance(resp_id, (str, int)) and resp_id in self._pending_list_ids
-            if is_tracked:
-                self._pending_list_ids.discard(resp_id)
-            elif not all(isinstance(t, dict) and isinstance(t.get("name"), str) for t in tools):
-                return msg
-
-            filtered_tools: list[Any] = []
-            pins_dirty = False
-            action = "blocked" if self.mode == "block" else "warned"
-
-            for tool in tools:
-                if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
-                    if self.mode == "warn":
-                        filtered_tools.append(tool)
-                    continue
-
-                name = tool["name"]
-                digest = canonical_tool_hash(tool)
-                reasons: list[str] = []
-                event_kind: str | None = None
-
-                poison = scan_tool_poisoning(tool)
-                if poison:
-                    reasons.extend(poison)
-                    event_kind = "mcp_tool_poisoning"
-
-                session_pin = self._session_pins.get(name)
-                persisted_pin = self._persisted_pins.get(name)
-                if session_pin is not None and session_pin != digest:
-                    reasons.append("rug_pull:session_hash_changed")
-                    if event_kind is None:
-                        event_kind = "mcp_tool_rug_pull"
-                elif persisted_pin is not None and persisted_pin != digest:
-                    reasons.append("pin_drift:persisted_hash_changed")
-                    if event_kind is None:
-                        event_kind = "mcp_tool_pin_drift"
-
-                if reasons:
+        if isinstance(tools, list):
+            with self._lock:
+                is_tracked = id_key is not None and id_key in self._pending_list_ids
+                if is_tracked and id_key is not None:
+                    self._pending_list_ids.pop(id_key, None)
+                else:
                     self._audit(
                         {
-                            "event": event_kind or "mcp_tool_violation",
-                            "action": action,
-                            "tool": name,
-                            "hash": digest,
-                            "reasons": reasons,
+                            "event": "mcp_unsolicited_tools_list",
+                            "action": "ignored",
+                            "reasons": ["untracked tools/list response did not mutate pins"],
                         }
                     )
-                    if self.mode == "block":
-                        self._blocked_tools[name] = ", ".join(reasons)
+                    return msg
+
+                filtered_tools: list[Any] = []
+                pins_dirty = False
+                action = "blocked" if self.mode == "block" else "warned"
+
+                for tool in tools:
+                    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                        if self.mode == "warn":
+                            filtered_tools.append(tool)
                         continue
-                    self._session_pins.setdefault(name, digest)
+
+                    name = tool["name"]
+                    digest = canonical_tool_hash(tool)
+                    reasons: list[str] = []
+                    event_kind: str | None = None
+
+                    poison = scan_tool_poisoning(tool)
+                    if poison:
+                        reasons.extend(poison)
+                        event_kind = "mcp_tool_poisoning"
+
+                    session_pin = self._session_pins.get(name)
+                    persisted_pin = self._persisted_pins.get(name)
+                    if session_pin is not None and session_pin != digest:
+                        reasons.append("rug_pull:session_hash_changed")
+                        if event_kind is None:
+                            event_kind = "mcp_tool_rug_pull"
+                    elif persisted_pin is not None and persisted_pin != digest:
+                        reasons.append("pin_drift:persisted_hash_changed")
+                        if event_kind is None:
+                            event_kind = "mcp_tool_pin_drift"
+
+                    if reasons:
+                        self._audit(
+                            {
+                                "event": event_kind or "mcp_tool_violation",
+                                "action": action,
+                                "tool": name,
+                                "hash": digest,
+                                "reasons": reasons,
+                            }
+                        )
+                        if self.mode == "block":
+                            self._blocked_tools[name] = ", ".join(reasons)
+                            continue
+                        self._session_pins.setdefault(name, digest)
+                        filtered_tools.append(tool)
+                        continue
+
+                    if self.mode == "block" and name in self._blocked_tools:
+                        continue
+
+                    self._session_pins[name] = digest
+                    if name not in self._persisted_pins:
+                        self._persisted_pins[name] = digest
+                        pins_dirty = True
                     filtered_tools.append(tool)
-                    continue
 
-                if self.mode == "block" and name in self._blocked_tools:
-                    continue
+                if pins_dirty:
+                    self._save_pins()
 
-                self._session_pins[name] = digest
-                if name not in self._persisted_pins:
-                    self._persisted_pins[name] = digest
-                    pins_dirty = True
-                filtered_tools.append(tool)
+            new_result = dict(result)
+            new_result["tools"] = filtered_tools
+            new_msg = dict(msg)
+            new_msg["result"] = new_result
+            return new_msg
 
-            if pins_dirty:
-                self._save_pins()
+        if id_key is not None:
+            with self._lock:
+                tool_name = self._pending_call_ids.pop(id_key, None)
+            if tool_name is not None and self._session_policy is not None:
+                sanitized_result, resp_tags = self._session_policy.inspect_tool_response(
+                    tool_name, result
+                )
+                if resp_tags:
+                    with self._lock:
+                        self._audit(
+                            {
+                                "event": "mcp_response_inspected",
+                                "action": "inspected",
+                                "tool": tool_name,
+                                "tags": list(resp_tags),
+                            }
+                        )
+                    new_msg = dict(msg)
+                    new_msg["result"] = sanitized_result
+                    return new_msg
 
-        new_result = dict(result)
-        new_result["tools"] = filtered_tools
-        new_msg = dict(msg)
-        new_msg["result"] = new_result
-        return new_msg
+        return msg
 
 
 def _read_bounded_line(stream: BinaryIO, max_bytes: int) -> tuple[bytes | None, bool]:
@@ -738,6 +654,20 @@ def _write_json_line(stream: BinaryIO, payload: dict[str, Any], lock: threading.
     return True
 
 
+def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.wait(timeout=_CHILD_EOF_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 def run_mcp_wrap(
     command: list[str],
     *,
@@ -747,6 +677,7 @@ def run_mcp_wrap(
     policy_path: Path | None = None,
     reset_pins: bool = False,
     audit_path: Path | None = None,
+    preset: str | None = None,
 ) -> int:
     """Wrap a stdio MCP server command with Hedgerow's bidirectional guardrail proxy."""
     if not command or not all(isinstance(part, str) and part for part in command):
@@ -759,6 +690,7 @@ def run_mcp_wrap(
         pin_file=pin_file,
         policy_path=policy_path,
         audit_path=audit_path,
+        preset=preset,
     )
     if reset_pins:
         guard.reset_pins()
@@ -769,6 +701,7 @@ def run_mcp_wrap(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=None,
+        env=guard.child_env(),
     )
     child_stdin = proc.stdin
     child_stdout = proc.stdout
@@ -779,6 +712,7 @@ def run_mcp_wrap(
 
     stdout_lock = threading.Lock()
     child_stdin_lock = threading.Lock()
+    done_event = threading.Event()
     client_in = sys.stdin.buffer
     client_out = sys.stdout.buffer
 
@@ -811,59 +745,55 @@ def run_mcp_wrap(
                         stdout_lock,
                     )
                     continue
-                if isinstance(msg, dict):
-                    forward_msg, synthetic_err = guard.inspect_client_message(msg)
-                    if synthetic_err is not None:
-                        _write_json_line(client_out, synthetic_err, stdout_lock)
-                    if forward_msg is None:
-                        continue
-                    if not _write_json_line(child_stdin, forward_msg, child_stdin_lock):
-                        break
-                else:
-                    _write_json_line(
-                        client_out,
-                        _jsonrpc_error(None, ERR_INVALID_REQUEST, "request must be a JSON object"),
-                        stdout_lock,
-                    )
+                forward_msg, synthetic_err = guard.inspect_client_message(msg)
+                if synthetic_err is not None:
+                    _write_json_line(client_out, synthetic_err, stdout_lock)
+                if forward_msg is None:
+                    continue
+                if not _write_json_line(child_stdin, forward_msg, child_stdin_lock):
+                    break
         finally:
             with child_stdin_lock:
                 try:
                     child_stdin.close()
                 except OSError:
                     pass
+            done_event.set()
 
     def server_to_client() -> None:
-        while True:
-            raw, oversized = _read_bounded_line(child_stdout, MAX_LINE_BYTES)
-            if raw is None:
-                break
-            if oversized:
-                _write_json_line(
-                    client_out,
-                    _jsonrpc_error(
-                        None,
-                        ERR_INVALID_REQUEST,
-                        f"server message exceeds maximum size of {MAX_LINE_BYTES} bytes",
-                    ),
-                    stdout_lock,
-                )
-                continue
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                msg = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_json_line(
-                    client_out,
-                    _jsonrpc_error(None, ERR_PARSE, "invalid JSON from wrapped MCP server"),
-                    stdout_lock,
-                )
-                continue
-            if isinstance(msg, dict):
+        try:
+            while True:
+                raw, oversized = _read_bounded_line(child_stdout, MAX_LINE_BYTES)
+                if raw is None:
+                    break
+                if oversized:
+                    _write_json_line(
+                        client_out,
+                        _jsonrpc_error(
+                            None,
+                            ERR_INVALID_REQUEST,
+                            f"server message exceeds maximum size of {MAX_LINE_BYTES} bytes",
+                        ),
+                        stdout_lock,
+                    )
+                    continue
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                try:
+                    msg = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    _write_json_line(
+                        client_out,
+                        _jsonrpc_error(None, ERR_PARSE, "invalid JSON from wrapped MCP server"),
+                        stdout_lock,
+                    )
+                    continue
                 out_msg = guard.inspect_server_message(msg)
                 if not _write_json_line(client_out, out_msg, stdout_lock):
                     break
+        finally:
+            done_event.set()
 
     c2s = threading.Thread(target=client_to_server, name="mcp-proxy-c2s", daemon=True)
     s2c = threading.Thread(target=server_to_client, name="mcp-proxy-s2c", daemon=True)
@@ -871,22 +801,17 @@ def run_mcp_wrap(
     s2c.start()
 
     try:
-        s2c.join()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        done_event.wait()
+        _terminate_child(proc)
+        s2c.join(timeout=2)
+    except KeyboardInterrupt:
+        if proc.poll() is None:
             proc.terminate()
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2)
-    except KeyboardInterrupt:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+        s2c.join(timeout=1)
 
     return proc.returncode if proc.returncode is not None else 0

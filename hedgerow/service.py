@@ -421,9 +421,19 @@ def service_restart_if_active(
         )
         return True, rc, msg
     if plat == "windows":
-        from hedgerow.daemon import daemon_down
+        from hedgerow.daemon import _state_nonce, daemon_down, query_health, read_daemon_state
 
-        daemon_down()
+        daemon_st = read_daemon_state()
+        daemon_url = str(daemon_st.get("url") or "") if daemon_st else ""
+        if (
+            daemon_st is None
+            or not daemon_url
+            or query_health(daemon_url, timeout=1.0, nonce=_state_nonce(daemon_st)) is None
+        ):
+            return False, 0, ""
+        down_rc, down_msg = daemon_down()
+        if down_rc != 0:
+            return True, down_rc, down_msg
         rc, msg = _run_cmd(runner, ["schtasks", "/Run", "/TN", _WIN_TASK_NAME])
         return True, rc, msg
     return False, 0, ""

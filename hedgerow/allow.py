@@ -63,7 +63,7 @@ def _is_entry_expired(entry: dict[str, Any], now_utc: datetime) -> bool:
         return True
     stripped = raw.strip()
     if not stripped:
-        return False
+        return True
     normalized = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
     try:
         dt = datetime.fromisoformat(normalized)
@@ -97,7 +97,12 @@ def filter_expired_entries(
     Malformed expires_at values are dropped (fail-closed) so a broken expiration
     cannot silently turn a temporary exception into a permanent one.
     """
-    ref_now = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    if now is None:
+        ref_now = datetime.now(UTC)
+    elif now.tzinfo is None:
+        ref_now = now.replace(tzinfo=UTC)
+    else:
+        ref_now = now.astimezone(UTC)
     if isinstance(entries_or_data, dict):
         result = dict(entries_or_data)
         for key in ("allow", "acknowledge_unverified"):
@@ -123,10 +128,14 @@ def last_blocked_event(path: Path | None = None) -> dict[str, Any] | None:
         blocks = ev.get("blocks")
         if isinstance(blocks, list) and blocks:
             for blk in reversed(blocks):
-                if isinstance(blk, dict):
-                    merged = dict(blk)
-                    merged.setdefault("ts", ev.get("ts"))
-                    return merged
+                if not isinstance(blk, dict):
+                    continue
+                blk_verdict = str(blk.get("verdict") or "")
+                if blk_verdict in _NON_BLOCKING_VERDICTS:
+                    continue
+                merged = dict(blk)
+                merged.setdefault("ts", ev.get("ts"))
+                return merged
     return None
 
 

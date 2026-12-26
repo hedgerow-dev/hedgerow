@@ -12,6 +12,7 @@ import json
 import math
 import os
 import pickle
+import queue
 import re
 import secrets
 import shutil
@@ -24,7 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -123,26 +124,17 @@ _FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     "uvx": ("--version", "-V", "--help", "-h"),
     "pipx": ("--version", "-V", "--help", "-h"),
     "npm": (
-        "run",
-        "test",
-        "t",
-        "start",
-        "stop",
-        "restart",
-        "build",
         "ls",
         "list",
         "view",
         "info",
         "show",
         "outdated",
-        "audit",
         "whoami",
         "config",
         "root",
         "prefix",
         "bin",
-        "version",
         "--version",
         "-v",
         "--help",
@@ -150,11 +142,6 @@ _FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
         "help",
     ),
     "pnpm": (
-        "run",
-        "test",
-        "t",
-        "start",
-        "build",
         "ls",
         "list",
         "view",
@@ -168,11 +155,6 @@ _FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
         "help",
     ),
     "yarn": (
-        "run",
-        "test",
-        "t",
-        "start",
-        "build",
         "ls",
         "list",
         "view",
@@ -187,11 +169,6 @@ _FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
     ),
     "npx": ("--version", "-v", "-V", "--help", "-h"),
     "bun": (
-        "run",
-        "test",
-        "t",
-        "start",
-        "build",
         "ls",
         "list",
         "view",
@@ -490,12 +467,65 @@ def build_proxy_config(
     return bkt_proxy.ProxyConfig(**kwargs)
 
 
+def _parse_entry_expiry(entry: Mapping[str, Any]) -> datetime | None:
+    raw = entry.get("expires_at")
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    normalized = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _earliest_expiry(
+    allow: list[dict[str, str]],
+    ack: list[dict[str, str]],
+) -> datetime | None:
+    earliest: datetime | None = None
+    for entry in (*allow, *ack):
+        if not isinstance(entry, Mapping):
+            continue
+        dt = _parse_entry_expiry(entry)
+        if dt is not None and (earliest is None or dt < earliest):
+            earliest = dt
+    return earliest
+
+
+def _refresh_expired_allowlist(
+    proxy_state: Any,
+    now: datetime | None = None,
+) -> datetime | None:
+    cfg = getattr(proxy_state, "config", None)
+    if cfg is None or not hasattr(cfg, "allow_entries") or not hasattr(cfg, "ack_entries"):
+        return None
+    if now is None:
+        ref_now = datetime.now(UTC)
+    elif now.tzinfo is None:
+        ref_now = now.replace(tzinfo=UTC)
+    else:
+        ref_now = now.astimezone(UTC)
+    lock = getattr(proxy_state, "_lock", None)
+    ctx = lock if lock is not None and hasattr(lock, "__enter__") else contextlib.nullcontext()
+    with ctx:
+        cfg.allow_entries = filter_expired_entries(cfg.allow_entries, now=ref_now)
+        cfg.ack_entries = filter_expired_entries(cfg.ack_entries, now=ref_now)
+        return _earliest_expiry(cfg.allow_entries, cfg.ack_entries)
+
+
 def _drain_blocked_events(
     proxy_state: Any,
     last_seq: int,
     audit_path: Path | None,
     *,
     notify: bool = True,
+    notifier: Callable[[str, str], Any] | None = None,
 ) -> int:
     """Persist new blocked/held proxy events to audit.jsonl and notify once per event."""
     if proxy_state is None or not hasattr(proxy_state, "events_since"):
@@ -575,8 +605,15 @@ def _drain_blocked_events(
                 parts.append(ecosystem)
             if rule_ids:
                 parts.append(", ".join(rule_ids[:3]))
-            notify_block(title, " | ".join(parts))
+            body = " | ".join(parts)
+            if notifier is not None:
+                notifier(title, body)
+            else:
+                notify_block(title, body)
     return new_seq
+
+
+_NOTIFY_QUEUE_MAX = 64
 
 
 def serve_daemon(
@@ -600,13 +637,45 @@ def serve_daemon(
 
             stop_started = threading.Event()
             stop_polling = threading.Event()
+            poll_lock = threading.Lock()
             audit_path = config.effective_audit_log()
             last_seq = 0
+            next_expiry = _earliest_expiry(
+                getattr(proxy_cfg, "allow_entries", []),
+                getattr(proxy_cfg, "ack_entries", []),
+            )
+            notify_queue: queue.Queue[tuple[str, str] | None] = queue.Queue(
+                maxsize=_NOTIFY_QUEUE_MAX
+            )
+
+            def _enqueue_notify(title: str, body: str) -> None:
+                with contextlib.suppress(queue.Full):
+                    notify_queue.put_nowait((title, body))
+
+            def _notify_worker() -> None:
+                while True:
+                    item = notify_queue.get()
+                    if item is None:
+                        return
+                    title, body = item
+                    with contextlib.suppress(OSError, RuntimeError, subprocess.SubprocessError):
+                        notify_block(title, body)
+
+            notifier_thread = threading.Thread(target=_notify_worker, daemon=True)
 
             def _poll_events() -> None:
-                nonlocal last_seq
+                nonlocal last_seq, next_expiry
                 while not stop_polling.wait(_EVENT_POLL_INTERVAL_SECONDS):
-                    last_seq = _drain_blocked_events(proxy_state, last_seq, audit_path)
+                    now = datetime.now(UTC)
+                    if next_expiry is not None and now >= next_expiry:
+                        next_expiry = _refresh_expired_allowlist(proxy_state, now=now)
+                    with poll_lock:
+                        last_seq = _drain_blocked_events(
+                            proxy_state,
+                            last_seq,
+                            audit_path,
+                            notifier=_enqueue_notify,
+                        )
 
             poller = threading.Thread(target=_poll_events, daemon=True)
 
@@ -631,13 +700,22 @@ def serve_daemon(
             if nonce:
                 state_payload["nonce"] = nonce
             write_private_json(target_state, state_payload)
+            notifier_thread.start()
             poller.start()
             try:
                 server.serve_forever()
             finally:
                 stop_polling.set()
                 poller.join(timeout=2.0)
-                last_seq = _drain_blocked_events(proxy_state, last_seq, audit_path)
+                with poll_lock:
+                    last_seq = _drain_blocked_events(
+                        proxy_state,
+                        last_seq,
+                        audit_path,
+                        notify=False,
+                    )
+                with contextlib.suppress(queue.Full):
+                    notify_queue.put_nowait(None)
                 server.server_close()
                 current = _read_raw_state(target_state)
                 if current and current.get("pid") == my_pid:
@@ -957,8 +1035,46 @@ def _osv_summary() -> dict[str, Any]:
     return {"ok": rc == 0 and status == "ok", "status": status, "lines": lines}
 
 
-def _bypass_vars(env: Mapping[str, str]) -> list[str]:
-    return [name for name in BYPASS_ENV_VARS if env.get(name, "").strip()]
+def _is_active_proxy_npm_url(value: str, active_proxy_url: str | None) -> bool:
+    if not active_proxy_url:
+        return False
+    try:
+        val_parsed = urllib.parse.urlparse(value.strip())
+        act_parsed = urllib.parse.urlparse(active_proxy_url.strip())
+        val_port = val_parsed.port
+        act_port = act_parsed.port
+    except ValueError:
+        return False
+    if val_parsed.scheme not in ("http", "https") or act_parsed.scheme not in ("http", "https"):
+        return False
+    val_host = (val_parsed.hostname or "").lower()
+    act_host = (act_parsed.hostname or "").lower()
+    if val_host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if val_parsed.username is not None or val_parsed.password is not None:
+        return False
+    if val_parsed.query or val_parsed.fragment:
+        return False
+    return (
+        val_parsed.scheme == act_parsed.scheme
+        and val_host == act_host
+        and val_port == act_port
+        and val_parsed.path.rstrip("/") == "/npm"
+    )
+
+
+def _bypass_vars(env: Mapping[str, str], active_proxy_url: str | None = None) -> list[str]:
+    result: list[str] = []
+    for name in BYPASS_ENV_VARS:
+        val = env.get(name, "").strip()
+        if not val:
+            continue
+        if name in ("YARN_REGISTRY", "NPM_CONFIG_REGISTRY") and _is_active_proxy_npm_url(
+            val, active_proxy_url
+        ):
+            continue
+        result.append(name)
+    return result
 
 
 def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -966,6 +1082,7 @@ def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None)
     st = read_daemon_state()
     health = query_health(str(st["url"]), nonce=_state_nonce(st)) if st and st.get("url") else None
     running = st is not None and health is not None
+    active_url = str(st["url"]) if running and st and st.get("url") else None
     paused, paused_until, pause_remaining = _pause_info(st) if running else (False, None, 0)
     audit_path = config.effective_audit_log()
     recent_blocks = 0
@@ -984,7 +1101,7 @@ def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None)
         "daemon": {
             "running": running,
             "pid": st.get("pid") if running and st else None,
-            "url": st.get("url") if running and st else None,
+            "url": active_url,
             "started_at": st.get("started_at") if running and st else None,
             "paused": paused,
             "paused_until": paused_until,
@@ -992,7 +1109,7 @@ def collect_status(config: HedgerowConfig, env: Mapping[str, str] | None = None)
             "health": health,
         },
         "osv": _osv_summary(),
-        "bypass_env": _bypass_vars(cur_env),
+        "bypass_env": _bypass_vars(cur_env, active_proxy_url=active_url),
         "proxy_env_active": any(cur_env.get(k) for k in _PROXY_ENV_KEYS),
         "recent_blocks": recent_blocks,
     }
@@ -1042,7 +1159,13 @@ def run_doctor(
             }
         )
 
-    bypasses = _bypass_vars(cur_env)
+    st = read_daemon_state()
+    daemon_running = bool(
+        st and st.get("url") and query_health(str(st["url"]), nonce=_state_nonce(st)) is not None
+    )
+    active_url = str(st["url"]) if daemon_running and st and st.get("url") else None
+
+    bypasses = _bypass_vars(cur_env, active_proxy_url=active_url)
     if bypasses:
         checks.append(
             {
@@ -1114,8 +1237,7 @@ def run_doctor(
     except Exception as exc:  # noqa: BLE001
         checks.append({"name": "guard_self_test", "status": "fail", "detail": str(exc)})
 
-    st = read_daemon_state()
-    if st and st.get("url") and query_health(str(st["url"]), nonce=_state_nonce(st)) is not None:
+    if daemon_running and st is not None:
         checks.append(
             {
                 "name": "daemon",
@@ -1255,17 +1377,16 @@ def render_shell_hook(shell: str) -> str:
             "    end",
             '    if test -n "$url"',
             '        set -l clean (string trim -r -c / "$url")',
-            "        begin",
-            '            set -lx PIP_INDEX_URL "$clean/pypi/"',
-            '            set -lx UV_DEFAULT_INDEX "$clean/pypi/"',
-            '            set -lx npm_config_registry "$clean/npm/"',
-            '            set -lx BUN_CONFIG_REGISTRY "$clean/npm/"',
-            '            set -lx YARN_REGISTRY "$clean/npm/"',
-            '            set -lx YARN_NPM_REGISTRY_SERVER "$clean/npm/"',
-            '            set -lx HF_ENDPOINT "$clean/hf"',
-            "            set -lx HF_HUB_DISABLE_XET 1",
-            f"            command env {unset_args} $tool $rest",
-            "        end",
+            f"        command env {unset_args} \\",
+            '            PIP_INDEX_URL="$clean/pypi/" \\',
+            '            UV_DEFAULT_INDEX="$clean/pypi/" \\',
+            '            npm_config_registry="$clean/npm/" \\',
+            '            BUN_CONFIG_REGISTRY="$clean/npm/" \\',
+            '            YARN_REGISTRY="$clean/npm/" \\',
+            '            YARN_NPM_REGISTRY_SERVER="$clean/npm/" \\',
+            '            HF_ENDPOINT="$clean/hf" \\',
+            '            HF_HUB_DISABLE_XET="1" \\',
+            "            $tool $rest",
             "    else",
             "        hedgerow run -- $tool $rest",
             "    end",
@@ -1305,7 +1426,7 @@ def render_shell_hook(shell: str) -> str:
             "function _hedgerow_wrap {",
             "    if ($args.Count -lt 1) { return }",
             "    $tool = [string]$args[0]",
-            "    $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }",
+            "    $rest = @(if ($args.Count -gt 1) { $args[1..($args.Count - 1)] })",
             "    $orig = Get-Command -Name $tool -CommandType Application "
             "-ErrorAction SilentlyContinue | Select-Object -First 1",
             "    if (-not $orig) {",
@@ -1808,6 +1929,12 @@ def reload_daemon_if_running(home: Path | None = None) -> dict[str, Any]:
             "detail": str(exc),
         }
 
+    parsed = urllib.parse.urlparse(url)
+    bind_host = parsed.hostname
+    try:
+        bind_port = parsed.port
+    except ValueError:
+        bind_port = None
     down_rc, down_msg = daemon_down()
     if down_rc != 0:
         return {
@@ -1817,7 +1944,7 @@ def reload_daemon_if_running(home: Path | None = None) -> dict[str, Any]:
             "returncode": down_rc,
             "detail": down_msg,
         }
-    up_rc, up_msg = daemon_up(cfg, explicit_config=explicit_cfg)
+    up_rc, up_msg = daemon_up(cfg, host=bind_host, port=bind_port, explicit_config=explicit_cfg)
     return {
         "running": True,
         "reloaded": up_rc == 0,

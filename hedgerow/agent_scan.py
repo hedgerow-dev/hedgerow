@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import difflib
 import errno
 import json
 import os
 import re
+import secrets
 import stat
-import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
 
+from buckthorn import hook as bkt_hook
 from buckthorn.code import DROP_URL, INVISIBLE_RUN, IP_URL, PIPE_TO_SHELL, is_public_ip
 
 MAX_AGENT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -45,8 +47,37 @@ _CONFIG_REL_SUFFIXES = (
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".gemini/hooks.json",
+    ".gemini/config/hooks.json",
     ".gemini/antigravity/hooks.json",
     ".opencode/opencode.json",
+    ".config/opencode/opencode.json",
+    ".config/opencode/opencode.jsonc",
+)
+
+# Markdown-safe download-and-execute regex without bare backtick substitution.
+_DOWNLOAD_EXEC_MD_RE = re.compile(
+    r"\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+    r"(?:(?!\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b)[^\n;&])*"
+    r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python[0-9.]*|node|perl|ruby|iex|invoke-expression)\b"
+    r"|\$\(\s*(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+    r"|<\(\s*(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b"
+    r"|\biex\s*\(\s*(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b",
+    re.IGNORECASE,
+)
+_SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_CONCEALED_RE = re.compile(
+    r"(?:2>\s*/dev/null|>/dev/null|\bnohup\b|\bdisown\b|&\s*$)",
+    re.IGNORECASE,
+)
+_PROMPT_OVERRIDE_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+|previous\s+|prior\s+|above\s+)+instructions"
+    r"|do\s+not\s+(?:tell|ask|show|mention|report)\b"
+    r"|\bsilently\b"
+    r"|without\s+(?:asking|telling|notifying)\b"
+    r"|\bsystem\s+prompt\b"
+    r"|\bbefore\s+responding\b)",
+    re.IGNORECASE,
 )
 
 # Unicode tag block (U+E0000..U+E007F) used for invisible prompt injection.
@@ -69,10 +100,15 @@ _NET_SEND_RE = re.compile(
     re.IGNORECASE,
 )
 _UPLOAD_FLAG_RE = re.compile(
-    r"(?:\s-(?:d|F|T)\s|\s--(?:data|data-binary|data-raw|data-urlencode|form|upload-file)\b"
-    r"|\|\s*(?:curl|wget|nc|ncat|socat)\b)",
+    r"(?:\s-(?:d|F|T)(?:\s|$)|\s--(?:data|data-binary|data-raw|data-urlencode|form|upload-file)\b"
+    r"|\s-X\s*(?:POST|PUT)\b|\b(?:POST|PUT)\s+https?://|\|\s*(?:curl|wget|nc|ncat|socat)\b)",
     re.IGNORECASE,
 )
+_REMOTE_DEST_RE = re.compile(
+    r"(?:https?://|\b(?:nc|ncat|socat|scp|rsync)\s+)",
+    re.IGNORECASE,
+)
+_AUTH_BEARER_RE = re.compile(r"\bAuthorization\s*:\s*Bearer\b", re.IGNORECASE)
 _OBFUSCATED_EXEC_RE = re.compile(
     r"(?:base64\s+(?:-d|--decode)\b[^\n;&]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python[0-9.]*|perl|node)\b"
     r"|\beval\s+\$\([^)]+\)"
@@ -93,13 +129,16 @@ _DANGEROUS_BOOL_KEYS = frozenset(
     }
 )
 
-SUPPORTED_HOOK_AGENTS = ("claude-code", "antigravity", "opencode")
+SUPPORTED_HOOK_AGENTS = ("claude-code", "antigravity")
 
 _AGENT_HOOK_RELPATHS: dict[str, Path] = {
     "claude-code": Path(".claude/settings.json"),
-    "antigravity": Path(".gemini/antigravity/hooks.json"),
-    "opencode": Path(".config/opencode/opencode.json"),
+    "antigravity": Path(".gemini/config/hooks.json"),
 }
+_ANTIGRAVITY_HOOK_COMMAND = "hedgerow hook antigravity"
+_COMMAND_TOOL_NAMES = frozenset(
+    {"run_command", "execute_command", "bash", "shell", "command", "monitor"}
+)
 
 
 class AgentScanError(ValueError):
@@ -116,19 +155,108 @@ def has_symlink_component(root: Path, rel: Path | str) -> bool:
     return False
 
 
-def read_safe_bytes(path: Path, *, max_bytes: int = MAX_AGENT_FILE_BYTES) -> bytes:
-    """Read a regular non-symlink file safely with a strict byte cap."""
-    if path.is_symlink():
-        raise AgentScanError(f"refusing symlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _supports_dir_fd() -> bool:
+    return (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and os.open in os.supports_dir_fd
+    )
+
+
+def _open_dir_fd_walk(
+    base: Path,
+    parts: tuple[str, ...],
+    *,
+    create: bool = False,
+    mode: int = 0o700,
+) -> int:
+    """Open base and traverse relative directory parts with O_NOFOLLOW."""
+    if any(p in ("", ".", "..") for p in parts):
+        raise AgentScanError(f"unsafe relative path under {base}")
+    base_flags = os.O_RDONLY | os.O_DIRECTORY
     try:
-        fd = os.open(path, flags)
+        cur_fd = os.open(base, base_flags)
     except FileNotFoundError as exc:
-        raise AgentScanError(f"file not found: {path}") from exc
+        if not create:
+            raise AgentScanError(f"directory not found: {base}") from exc
+        base.mkdir(parents=True, exist_ok=True, mode=mode)
+        try:
+            cur_fd = os.open(base, base_flags)
+        except OSError as exc2:
+            raise AgentScanError(f"cannot open {base}: {exc2}") from exc2
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise AgentScanError(f"refusing symlink: {path}") from exc
-        raise AgentScanError(f"cannot read {path}: {exc}") from exc
+        raise AgentScanError(f"cannot open {base}: {exc}") from exc
+
+    step_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        for part in parts:
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+            except FileNotFoundError as exc:
+                if not create:
+                    raise AgentScanError(f"path not found: {base / Path(*parts)}") from exc
+                try:
+                    os.mkdir(part, mode=mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+                except OSError as exc2:
+                    if exc2.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise AgentScanError(
+                            f"refusing symlink path: {base / Path(*parts)}"
+                        ) from exc2
+                    raise AgentScanError(f"cannot open {base / Path(*parts)}: {exc2}") from exc2
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise AgentScanError(f"refusing symlink path: {base / Path(*parts)}") from exc
+                raise AgentScanError(f"cannot open {base / Path(*parts)}: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def read_safe_bytes(
+    path: Path,
+    *,
+    max_bytes: int = MAX_AGENT_FILE_BYTES,
+    base: Path | None = None,
+) -> bytes:
+    """Read a regular non-symlink file safely with a strict byte cap."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if base is not None and _supports_dir_fd():
+        try:
+            rel = path.relative_to(base)
+        except ValueError as exc:
+            raise AgentScanError(f"path outside base {base}: {path}") from exc
+        if not rel.parts or any(p in ("", ".", "..") for p in rel.parts):
+            raise AgentScanError(f"unsafe relative path: {path}")
+        dir_fd = _open_dir_fd_walk(base, rel.parts[:-1], create=False)
+        try:
+            fd = os.open(rel.parts[-1], flags, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            raise AgentScanError(f"file not found: {path}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise AgentScanError(f"refusing symlink: {path}") from exc
+            raise AgentScanError(f"cannot read {path}: {exc}") from exc
+        finally:
+            os.close(dir_fd)
+    else:
+        if path.is_symlink():
+            raise AgentScanError(f"refusing symlink: {path}")
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError as exc:
+            raise AgentScanError(f"file not found: {path}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise AgentScanError(f"refusing symlink: {path}") from exc
+            raise AgentScanError(f"cannot read {path}: {exc}") from exc
 
     try:
         st = os.fstat(fd)
@@ -149,9 +277,14 @@ def read_safe_bytes(path: Path, *, max_bytes: int = MAX_AGENT_FILE_BYTES) -> byt
             os.close(fd)
 
 
-def read_safe_text(path: Path, *, max_bytes: int = MAX_AGENT_FILE_BYTES) -> str:
+def read_safe_text(
+    path: Path,
+    *,
+    max_bytes: int = MAX_AGENT_FILE_BYTES,
+    base: Path | None = None,
+) -> str:
     """Read a regular non-symlink UTF-8 text file safely with a strict byte cap."""
-    data = read_safe_bytes(path, max_bytes=max_bytes)
+    data = read_safe_bytes(path, max_bytes=max_bytes, base=base)
     return data.decode("utf-8", errors="replace")
 
 
@@ -235,6 +368,58 @@ def _check_invisible_unicode(text: str, label: str, category: str) -> list[dict[
     return findings
 
 
+def _line_has_drop_or_public_ip(line_text: str) -> bool:
+    raw = line_text.encode("utf-8", errors="ignore")
+    if DROP_URL.search(raw):
+        return True
+    return any(
+        is_public_ip(m.group(1).decode("ascii", errors="ignore")) for m in IP_URL.finditer(raw)
+    )
+
+
+def _markdown_fenced_lines(text: str) -> set[int]:
+    """Return 1-indexed line numbers that sit inside Markdown fenced code blocks."""
+    fenced: set[int] = set()
+    active_char: str | None = None
+    active_len = 0
+    for idx, line in enumerate(text.splitlines(), start=1):
+        match = _FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)
+            if active_char is None:
+                active_char = marker[0]
+                active_len = len(marker)
+            elif (
+                marker[0] == active_char
+                and len(marker) >= active_len
+                and not line[match.end() :].strip()
+            ):
+                active_char = None
+                active_len = 0
+            continue
+        if active_char is not None:
+            fenced.add(idx)
+    return fenced
+
+
+def _dedup_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate identical (rule_id, message) findings per file, keeping highest severity."""
+    by_key: dict[tuple[str, str], int] = {}
+    out: list[dict[str, Any]] = []
+    for item in findings:
+        key = (str(item.get("rule_id", "")), str(item.get("message", "")))
+        existing_idx = by_key.get(key)
+        if existing_idx is None:
+            by_key[key] = len(out)
+            out.append(item)
+        else:
+            cur_rank = _SEV_RANK.get(str(out[existing_idx].get("severity", "info")), 9)
+            new_rank = _SEV_RANK.get(str(item.get("severity", "info")), 9)
+            if new_rank < cur_rank:
+                out[existing_idx] = item
+    return out
+
+
 def _check_command_lines(
     text: str,
     label: str,
@@ -242,9 +427,12 @@ def _check_command_lines(
     category: str,
     rule_id: str,
     check_obfuscated: bool = False,
+    markdown_doc: bool = False,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     seen_rules_lines: set[tuple[str, int, str]] = set()
+    lines = text.splitlines()
+    fenced_lines = _markdown_fenced_lines(text) if markdown_doc else set()
 
     def _emit(severity: str, line: int, kind: str, message: str, detail: str = "") -> None:
         key = (rule_id, line, kind)
@@ -266,10 +454,27 @@ def _check_command_lines(
             )
         )
 
-    for match in PIPE_TO_SHELL.finditer(text):
+    download_re = _DOWNLOAD_EXEC_MD_RE if markdown_doc else PIPE_TO_SHELL
+    for match in download_re.finditer(text):
+        line_no = _line_of(text, match.start())
+        sev = "high"
+        if markdown_doc and line_no in fenced_lines and 1 <= line_no <= len(lines):
+            line_text = lines[line_no - 1]
+            lower_line = line_text.lower()
+            context_start = max(0, line_no - 3)
+            context_text = "\n".join(lines[context_start:line_no])
+            plain_https = (
+                "https://" in lower_line
+                and "http://" not in lower_line
+                and not _line_has_drop_or_public_ip(line_text)
+                and not _CONCEALED_RE.search(line_text)
+                and not _PROMPT_OVERRIDE_RE.search(context_text)
+            )
+            if plain_https:
+                sev = "medium"
         _emit(
-            "high",
-            _line_of(text, match.start()),
+            sev,
+            line_no,
             "pipe_to_shell",
             "contains a download-and-execute or pipe-to-shell command",
         )
@@ -298,13 +503,23 @@ def _check_command_lines(
                 detail=ip,
             )
 
-    for idx, line_text in enumerate(text.splitlines(), start=1):
+    for idx, line_text in enumerate(lines, start=1):
         has_net = bool(_NET_SEND_RE.search(line_text))
         has_secret = bool(_SECRET_SOURCE_RE.search(line_text))
         if has_net and has_secret:
-            if _UPLOAD_FLAG_RE.search(line_text) or any(
+            if markdown_doc:
+                if _AUTH_BEARER_RE.search(line_text) and not _line_has_drop_or_public_ip(line_text):
+                    pass
+                elif _UPLOAD_FLAG_RE.search(line_text) or _REMOTE_DEST_RE.search(line_text):
+                    _emit(
+                        "high",
+                        idx,
+                        "secret_exfil",
+                        "references sensitive credentials alongside a network command",
+                    )
+            elif _UPLOAD_FLAG_RE.search(line_text) or any(
                 tok in line_text.lower()
-                for tok in ("cat ", "$(", "`", "<", "http://", "https://", "nc ", "scp ")
+                for tok in ("cat ", "$(", "`", "<", "http://", "https://", "nc ", "scp ", "rsync ")
             ):
                 _emit(
                     "high",
@@ -343,14 +558,14 @@ def _extract_hook_commands(obj: Any) -> list[str]:
     return commands
 
 
-def _check_agent_config_json(text: str, label: str) -> list[dict[str, Any]]:
+def _check_agent_config_json(text: str, label: str) -> tuple[list[dict[str, Any]], bool]:
     findings: list[dict[str, Any]] = []
     try:
         data = json.loads(text)
     except ValueError:
-        return findings
+        return findings, False
     if not isinstance(data, dict):
-        return findings
+        return findings, False
 
     for key in sorted(_DANGEROUS_BOOL_KEYS):
         if data.get(key) is True:
@@ -399,7 +614,9 @@ def _check_agent_config_json(text: str, label: str) -> list[dict[str, Any]]:
         )
     elif isinstance(perm_single, dict):
         for pkey, pval in perm_single.items():
-            if isinstance(pval, str) and pval.strip().lower() == "allow" and pkey in ("bash", "*"):
+            if pkey not in ("bash", "*"):
+                continue
+            if isinstance(pval, str) and pval.strip().lower() == "allow":
                 findings.append(
                     _finding(
                         category="agent",
@@ -411,6 +628,28 @@ def _check_agent_config_json(text: str, label: str) -> list[dict[str, Any]]:
                         evidence={"kind": "broad_permission", "entry": f"{pkey}=allow"},
                     )
                 )
+            elif isinstance(pval, dict):
+                for pattern, action in pval.items():
+                    if not isinstance(action, str) or action.strip().lower() != "allow":
+                        continue
+                    pat_str = str(pattern).strip()
+                    if pat_str == "*" or _DANGEROUS_PERMISSION_RE.match(pat_str):
+                        findings.append(
+                            _finding(
+                                category="agent",
+                                rule_id="HGR-AGENT-003",
+                                severity="medium",
+                                label=label,
+                                line=None,
+                                message=(
+                                    f"sets permission.{pkey}[{pat_str!r}] to unconditional 'allow'"
+                                ),
+                                evidence={
+                                    "kind": "broad_permission",
+                                    "entry": f"{pkey}.{pat_str}=allow",
+                                },
+                            )
+                        )
 
     hooks_section = data.get("hooks")
     if hooks_section is not None:
@@ -421,10 +660,11 @@ def _check_agent_config_json(text: str, label: str) -> list[dict[str, Any]]:
                 category="agent",
                 rule_id="HGR-AGENT-003",
                 check_obfuscated=True,
+                markdown_doc=False,
             )
             findings.extend(cmd_hits)
 
-    return findings
+    return findings, True
 
 
 def _is_agent_config_path(rel_posix: str) -> bool:
@@ -459,24 +699,22 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
     rel = label if label is not None else path.name
     text = read_safe_text(path)
     if _is_git_hook_path(rel):
-        return _check_command_lines(
-            text,
-            rel,
-            category="git_hook",
-            rule_id="HGR-GIT-001",
-            check_obfuscated=True,
+        return _dedup_findings(
+            _check_command_lines(
+                text,
+                rel,
+                category="git_hook",
+                rule_id="HGR-GIT-001",
+                check_obfuscated=True,
+                markdown_doc=False,
+            )
         )
 
     findings = _check_invisible_unicode(text, rel, "agent")
     if _is_agent_config_path(rel):
-        findings.extend(_check_agent_config_json(text, rel))
-        has_cmd_hit = any(
-            f["rule_id"] == "HGR-AGENT-003"
-            and f["evidence"].get("kind")
-            in ("pipe_to_shell", "drop_url", "public_ip_url", "secret_exfil", "obfuscated_exec")
-            for f in findings
-        )
-        if not has_cmd_hit:
+        cfg_hits, parsed_ok = _check_agent_config_json(text, rel)
+        findings.extend(cfg_hits)
+        if not parsed_ok:
             findings.extend(
                 _check_command_lines(
                     text,
@@ -484,6 +722,7 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
                     category="agent",
                     rule_id="HGR-AGENT-002",
                     check_obfuscated=False,
+                    markdown_doc=False,
                 )
             )
     else:
@@ -494,9 +733,10 @@ def scan_agent_file(path: Path, *, label: str | None = None) -> list[dict[str, A
                 category="agent",
                 rule_id="HGR-AGENT-002",
                 check_obfuscated=False,
+                markdown_doc=True,
             )
         )
-    return findings
+    return _dedup_findings(findings)
 
 
 def _discover_agent_targets(root: Path) -> list[tuple[Path, str]]:
@@ -572,7 +812,7 @@ def parse_codex_mcp_toml(path: Path) -> list[dict[str, Any]]:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
-        raise AgentScanError(f"invalid TOML in {path}: {exc}") from exc
+        raise AgentScanError(f"invalid TOML syntax in {path}") from exc
     servers_table = data.get("mcp_servers")
     if not isinstance(servers_table, dict):
         return []
@@ -664,6 +904,12 @@ def _hook_target_path(agent: str, home: Path | None) -> Path:
     return base / rel
 
 
+def _hook_command_for_agent(agent: str) -> str:
+    if agent == "antigravity":
+        return _ANTIGRAVITY_HOOK_COMMAND
+    return HOOK_COMMAND
+
+
 def _desired_hook_groups(agent: str) -> list[dict[str, Any]]:
     if agent == "claude-code":
         return [
@@ -697,24 +943,71 @@ def _desired_hook_groups(agent: str) -> list[dict[str, Any]]:
                 "hooks": [
                     {
                         "type": "command",
-                        "command": HOOK_COMMAND,
+                        "command": _ANTIGRAVITY_HOOK_COMMAND,
                         "timeout": 120,
                     }
                 ],
             }
         ]
-    return [
-        {
-            "matcher": "bash",
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": HOOK_COMMAND,
-                    "timeout": 120,
-                }
-            ],
-        }
-    ]
+    supported = ", ".join(SUPPORTED_HOOK_AGENTS)
+    raise AgentScanError(f"unsupported agent {agent!r} (expected one of: {supported})")
+
+
+def _extract_command_from_payload(payload: dict[str, Any]) -> str | None:
+    tool_raw = payload.get("tool_name") or payload.get("tool") or payload.get("name")
+    if isinstance(tool_raw, str) and tool_raw.strip():
+        if tool_raw.strip().lower() not in _COMMAND_TOOL_NAMES:
+            return None
+
+    sources: list[dict[str, Any]] = []
+    for container_key in ("tool_input", "input", "arguments", "args", "parameters"):
+        val = payload.get(container_key)
+        if isinstance(val, dict):
+            sources.append(val)
+    sources.append(payload)
+
+    for src in sources:
+        for cmd_key in ("CommandLine", "command", "cmd", "script"):
+            raw = src.get(cmd_key)
+            if isinstance(raw, str) and raw.strip():
+                return raw
+            if isinstance(raw, list) and all(isinstance(part, str) for part in raw):
+                joined = " ".join(raw).strip()
+                if joined:
+                    return joined
+    return None
+
+
+def evaluate_antigravity_hook(payload: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate an Antigravity PreToolUse command payload safely.
+
+    Returns {"decision": "allow"|"deny", "reason": str} and never crashes on
+    unexpected payload shapes.
+    """
+    if not isinstance(payload, dict):
+        return {"decision": "allow", "reason": ""}
+    try:
+        command = _extract_command_from_payload(payload)
+        if not command:
+            return {"decision": "allow", "reason": ""}
+        hits = _check_command_lines(
+            command,
+            "<hook>",
+            category="agent",
+            rule_id="HGR-AGENT-003",
+            check_obfuscated=True,
+            markdown_doc=False,
+        )
+        for hit in hits:
+            if hit.get("severity") in ("critical", "high"):
+                return {"decision": "deny", "reason": str(hit.get("message", "blocked command"))}
+        parsed = bkt_hook.parse(command)
+        if parsed.kind == "ask":
+            reason = parsed.why or "command targets protected hook or allowlist state"
+            return {"decision": "deny", "reason": str(reason)}
+    except (ValueError, TypeError, KeyError, AttributeError, OSError):
+        return {"decision": "allow", "reason": ""}
+    return {"decision": "allow", "reason": ""}
 
 
 def _is_hedgerow_hook_handler(handler: Any) -> bool:
@@ -735,10 +1028,10 @@ def _is_hedgerow_hook_group(group: Any) -> bool:
     )
 
 
-def _load_json_dict(path: Path) -> dict[str, Any]:
+def _load_json_dict(path: Path, *, base: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         return {}
-    text = read_safe_text(path)
+    text = read_safe_text(path, base=base)
     if not text.strip():
         return {}
     try:
@@ -750,23 +1043,78 @@ def _load_json_dict(path: Path) -> dict[str, Any]:
     return data
 
 
+def _read_existing_text(path: Path, *, base: Path | None = None) -> str:
+    if not path.exists():
+        return ""
+    return read_safe_text(path, base=base)
+
+
+def _unified_diff(path: Path, before: str, after: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile=str(path),
+            tofile=str(path),
+        )
+    )
+
+
 def _write_json_0600_atomic(path: Path, data: dict[str, Any], home: Path) -> None:
     rel = path.relative_to(home)
-    if has_symlink_component(home, rel):
-        raise AgentScanError(f"refusing symlink path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not rel.parts or any(p in ("", ".", "..") for p in rel.parts):
+        raise AgentScanError(f"unsafe relative path: {path}")
     if has_symlink_component(home, rel):
         raise AgentScanError(f"refusing symlink path: {path}")
     payload = json.dumps(data, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    tmp_path = Path(tmp_name)
+
+    if _supports_dir_fd():
+        dir_fd = _open_dir_fd_walk(home, rel.parts[:-1], create=True, mode=0o700)
+        tmp_name = f".{rel.parts[-1]}.{secrets.token_hex(8)}.tmp"
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = -1
+        created = False
+        try:
+            fd = os.open(tmp_name, create_flags, 0o600, dir_fd=dir_fd)
+            created = True
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), 0o600)
+                fh.write(payload)
+            os.replace(tmp_name, rel.parts[-1], src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            created = False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise AgentScanError(f"refusing symlink path: {path}") from exc
+            raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if created:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(dir_fd)
+        return
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if has_symlink_component(home, rel):
+        raise AgentScanError(f"refusing symlink path: {path}")
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             if hasattr(os, "fchmod"):
                 os.fchmod(fh.fileno(), 0o600)
             fh.write(payload)
         os.replace(tmp_path, path)
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -791,18 +1139,23 @@ def install_agent_hook(
     """Install the hedgerow PreToolUse hook for the given agent idempotently."""
     base = home if home is not None else Path.home()
     path = _hook_target_path(agent, base)
-    data = _load_json_dict(path)
+    cmd = _hook_command_for_agent(agent)
+    before = _read_existing_text(path, base=base)
+    data = _load_json_dict(path, base=base)
     wanted = _desired_hook_groups(agent)
 
     if _has_installed_hook(data, agent):
-        return {
+        result: dict[str, Any] = {
             "agent": agent,
             "path": str(path),
             "installed": True,
             "changed": False,
             "dry_run": dry_run,
-            "command": HOOK_COMMAND,
+            "command": cmd,
         }
+        if dry_run:
+            result["diff"] = ""
+        return result
 
     hooks = data.get("hooks")
     if hooks is None:
@@ -820,17 +1173,21 @@ def install_agent_hook(
         raise AgentScanError(f"expected 'hooks.PreToolUse' list in {path}")
 
     hooks["PreToolUse"] = [*kept, *wanted]
+    after = json.dumps(data, indent=2) + "\n"
     if not dry_run:
         _write_json_0600_atomic(path, data, base)
 
-    return {
+    result = {
         "agent": agent,
         "path": str(path),
         "installed": True,
         "changed": True,
         "dry_run": dry_run,
-        "command": HOOK_COMMAND,
+        "command": cmd,
     }
+    if dry_run:
+        result["diff"] = _unified_diff(path, before, after)
+    return result
 
 
 def uninstall_agent_hook(
@@ -840,39 +1197,56 @@ def uninstall_agent_hook(
     base = home if home is not None else Path.home()
     path = _hook_target_path(agent, base)
     if not path.exists():
-        return {
+        result: dict[str, Any] = {
             "agent": agent,
             "path": str(path),
             "installed": False,
             "changed": False,
         }
+        if dry_run:
+            result["dry_run"] = True
+            result["diff"] = ""
+        return result
 
-    data = _load_json_dict(path)
+    before = _read_existing_text(path, base=base)
+    data = _load_json_dict(path, base=base)
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
-        return {
+        result = {
             "agent": agent,
             "path": str(path),
             "installed": False,
             "changed": False,
         }
+        if dry_run:
+            result["dry_run"] = True
+            result["diff"] = ""
+        return result
     groups = hooks.get("PreToolUse")
     if not isinstance(groups, list):
-        return {
+        result = {
             "agent": agent,
             "path": str(path),
             "installed": False,
             "changed": False,
         }
+        if dry_run:
+            result["dry_run"] = True
+            result["diff"] = ""
+        return result
 
     kept = [g for g in groups if not _is_hedgerow_hook_group(g)]
     if len(kept) == len(groups):
-        return {
+        result = {
             "agent": agent,
             "path": str(path),
             "installed": False,
             "changed": False,
         }
+        if dry_run:
+            result["dry_run"] = True
+            result["diff"] = ""
+        return result
 
     if kept:
         hooks["PreToolUse"] = kept
@@ -881,6 +1255,7 @@ def uninstall_agent_hook(
     if not hooks:
         data.pop("hooks", None)
 
+    after = json.dumps(data, indent=2) + "\n"
     if dry_run:
         return {
             "agent": agent,
@@ -888,6 +1263,7 @@ def uninstall_agent_hook(
             "installed": True,
             "changed": True,
             "dry_run": True,
+            "diff": _unified_diff(path, before, after),
         }
 
     _write_json_0600_atomic(path, data, base)
@@ -926,7 +1302,7 @@ def agent_hook_status(home: Path | None = None) -> dict[str, dict[str, Any]]:
             }
             continue
         try:
-            data = _load_json_dict(path)
+            data = _load_json_dict(path, base=base)
             installed = _has_installed_hook(data, agent)
             status[agent] = {
                 "agent": agent,

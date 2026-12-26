@@ -639,6 +639,10 @@ async function loadAuditLog() {
     const blocks = [];
     for (const ev of data.events || []) {
       const ts = ev.ts || "";
+      if (ev.event === "block") {
+        blocks.push({ ...ev, ts });
+        continue;
+      }
       for (const blk of ev.blocks || []) {
         blocks.push({ ...blk, ts });
       }
@@ -861,9 +865,12 @@ async function handleFolderAudit(evt) {
 async function handleHostAudit() {
   const panel = document.getElementById("audit-result");
   const sarifBtn = document.getElementById("audit-sarif-btn");
+  const hostBtn = document.getElementById("audit-host-btn");
+  if (hostBtn && hostBtn.disabled) return;
   clearNode(panel);
   panel.hidden = false;
   sarifBtn.disabled = true;
+  if (hostBtn) hostBtn.disabled = true;
   panel.appendChild(el("div", { className: "meta-text", text: "Auditing this machine..." }));
   const onlineCheck = document.getElementById("audit-online-check");
   const offline = !(onlineCheck && onlineCheck.checked);
@@ -940,6 +947,8 @@ async function handleHostAudit() {
   } catch (err) {
     clearNode(panel);
     panel.appendChild(el("div", { className: "badge badge-fail", text: err.message }));
+  } finally {
+    if (hostBtn) hostBtn.disabled = false;
   }
 }
 
