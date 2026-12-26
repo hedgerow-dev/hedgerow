@@ -107,6 +107,8 @@ def test_notify_suppressed_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_notify_rate_limit_and_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     reset_rate_limit()
+    monkeypatch.delenv("HEDGEROW_NO_NOTIFY", raising=False)
+    monkeypatch.delenv("CI", raising=False)
     calls: list[list[str]] = []
     fake_now = [100.0]
 
