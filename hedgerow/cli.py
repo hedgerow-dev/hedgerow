@@ -15,6 +15,7 @@ import importlib.machinery
 import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,9 @@ from hedgerow.allow import (
     DEFAULT_ALLOWLIST_NAME,
     add_ack_entry,
     add_allow_entry,
+    last_blocked_event,
     list_entries,
+    parse_expires,
     remove_entries,
 )
 from hedgerow.audit import AuditError, audit_repo, render_sarif, render_text
@@ -52,6 +55,7 @@ from hedgerow.config import (
 )
 from hedgerow.daemon import (
     BYPASS_ENV_VARS,
+    _state_nonce,
     build_proxy_config,
     cache_clear,
     cache_status,
@@ -61,7 +65,10 @@ from hedgerow.daemon import (
     daemon_pause,
     daemon_resume,
     daemon_up,
+    enable_workstation,
+    query_health,
     read_daemon_state,
+    reload_daemon_if_running,
     render_shell_hook,
     resolve_osv_snapshot,
     run_doctor,
@@ -75,10 +82,8 @@ from hedgerow.service import (
     service_uninstall,
 )
 
-_BUCKTHORN_COMMANDS = frozenset(
-    {"proxy", "check", "diff", "env", "osv", "guard", "hook", "hf", "mcp"}
-)
-_HAYWARD_COMMANDS = frozenset({"scan", "hub", "verify", "receipt", "lock"})
+_BUCKTHORN_COMMANDS = frozenset({"proxy", "check", "diff", "env", "osv", "guard", "hook", "hf"})
+_HAYWARD_COMMANDS = frozenset({"scan", "hub", "verify", "receipt", "lock", "explain"})
 _SUMMARY_KEYS = (
     "clean_scans",
     "clean_cache_hits",
@@ -97,9 +102,11 @@ Unified local proxy, package checker, and model load guard.
 
 commands:
   run         run a command with Buckthorn's proxy and Hayward's load guard
+  enable      install per-user auto-start service and shell hook in one step
   init        set up hedgerow.toml, Buckthorn CI/pre-commit, and optional Claude hook
-  audit       scan lockfiles, MCP configs, and model files in one report
+  audit       scan lockfiles, MCP configs, agent files, and model files in one report
   allow       manage allow and hash-pinned acknowledge_unverified entries
+  agent       install, uninstall, or inspect coding-agent hooks
   cache       show or clear the clean artifact proxy cache
   up            start the background localhost proxy daemon
   down          stop the background localhost proxy daemon
@@ -112,14 +119,18 @@ commands:
   shell-install install or remove the fenced hedgerow shell hook in a profile
   shell-status  check shell hook and agent integration status
   service       install, uninstall, or inspect per-user daemon auto-start
+  mcp           start unified Buckthorn, Hayward, and hedgerow_audit MCP server
+  mcp-wrap      wrap a stdio MCP server with poisoning, rug-pull, and policy guards
+  mcp-proxy     proxy a Streamable HTTP or SSE MCP server with runtime guards
+  mcp-policy    create or validate pinfold.dev/mcp-guardrails/v1 MCP policy files
   config        init, show, or set hedgerow.toml configuration
   log           show recent audit events from hedgerow run
 
 Buckthorn pass-through:
-  proxy, check, diff, env, osv, guard, hook, hf, mcp
+  proxy, check, diff, env, osv, guard, hook, hf
 
 Hayward pass-through:
-  scan, hub, verify, receipt, lock
+  scan, hub, verify, receipt, lock, explain
 
 options:
   -h, --help     show this help message and exit
@@ -173,6 +184,22 @@ def _warn_daemon_reload() -> None:
             "run 'hedgerow down && hedgerow up' to apply changes",
             file=sys.stderr,
         )
+
+
+def _reload_or_warn_daemon() -> None:
+    st = read_daemon_state()
+    if st is None:
+        return
+    url = str(st.get("url") or "")
+    if url and query_health(url, timeout=1.0, nonce=_state_nonce(st)) is not None:
+        res = reload_daemon_if_running()
+        if res.get("reloaded"):
+            print(
+                f"hedgerow: reloaded running daemon ({res.get('method')})",
+                file=sys.stderr,
+            )
+            return
+    _warn_daemon_reload()
 
 
 def _version_line() -> str:
@@ -379,12 +406,21 @@ def _run(argv: list[str]) -> int:
 
     env = os.environ.copy()
     if proxy_enabled:
-        bypasses = [k for k in BYPASS_ENV_VARS if env.get(k, "").strip()]
+        from hedgerow.daemon import is_npm_pnpm_bypass_key
+
+        bypasses = [
+            k
+            for k in env
+            if env.get(k, "").strip() and (k in BYPASS_ENV_VARS or is_npm_pnpm_bypass_key(k))
+        ]
+        for k in list(bypasses):
+            env.pop(k, None)
         for k in BYPASS_ENV_VARS:
             env.pop(k, None)
         if bypasses and not args.quiet:
+            names = ", ".join(sorted(bypasses))
             print(
-                f"hedgerow: warning: {', '.join(bypasses)} set; stripped so installs use the proxy",
+                f"hedgerow: warning: {names} set; stripped so installs use the proxy",
                 file=sys.stderr,
             )
 
@@ -442,7 +478,12 @@ def _run(argv: list[str]) -> int:
 
             stack.callback(_stop_proxy)
             env.update(proxy_mod.proxy_env_vars(base_url))
-            env["YARN_NPM_REGISTRY_SERVER"] = f"{base_url.rstrip('/')}/npm/"
+            pypi_url = f"{base_url.rstrip('/')}/pypi/"
+            npm_url = f"{base_url.rstrip('/')}/npm/"
+            env["PDM_PYPI_URL"] = pypi_url
+            env["YARN_NPM_REGISTRY_SERVER"] = npm_url
+            env["BUN_CONFIG_REGISTRY"] = npm_url
+            env["YARN_REGISTRY"] = npm_url
 
         try:
             proc = subprocess.run(cmd, env=env, shell=False)  # noqa: S603
@@ -770,6 +811,29 @@ def _cmd_config(argv: list[str]) -> int:
     return 0
 
 
+def _sanitize_terminal(value: Any) -> str:
+    """Strip ANSI escape sequences and ASCII control characters before terminal output."""
+    text = str(value if value is not None else "")
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
+    return "".join(ch for ch in text if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _clean_package_name(artifact: str) -> str:
+    name = artifact.strip()
+    for suffix in (".whl", ".tar.gz", ".tgz", ".zip"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    if "-" in name and "/" not in name:
+        return name.split("-", 1)[0]
+    return name
+
+
 def _cmd_log(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="hedgerow log")
     parser.add_argument("--config", type=Path, default=None)
@@ -795,6 +859,18 @@ def _cmd_log(argv: list[str]) -> int:
         print("no audit events yet")
         return 0
     for ev in events:
+        if ev.get("event") == "block":
+            raw_rids = ev.get("rule_ids")
+            rids_list = (
+                [_sanitize_terminal(r) for r in raw_rids] if isinstance(raw_rids, list) else []
+            )
+            rules = ", ".join(rids_list) or _sanitize_terminal(ev.get("verdict") or "blocked")
+            print(
+                f"{_sanitize_terminal(ev.get('ts', ''))}  BLOCK  "
+                f"{_sanitize_terminal(ev.get('artifact', '?'))}  "
+                f"verdict={_sanitize_terminal(ev.get('verdict', '?'))}  rules={rules}"
+            )
+            continue
         counts = ev.get("counts") or {}
         blocked = (
             int(counts.get("blocked_flagged", 0))
@@ -803,8 +879,11 @@ def _cmd_log(argv: list[str]) -> int:
             + int(counts.get("blocked_size_cap", 0))
             + int(counts.get("blocked_disallowed_url", 0))
         )
+        ts_s = _sanitize_terminal(ev.get("ts", ""))
+        cmd_s = _sanitize_terminal(ev.get("cmd", "?"))
+        exit_s = _sanitize_terminal(ev.get("exit_code", "?"))
         print(
-            f"{ev.get('ts', '')}  cmd={ev.get('cmd', '?')}  exit={ev.get('exit_code', '?')}  "
+            f"{ts_s}  cmd={cmd_s}  exit={exit_s}  "
             f"scanned={counts.get('clean_scans', 0)}  blocked={blocked}"
         )
     return 0
@@ -903,12 +982,248 @@ def _cmd_init(argv: list[str]) -> int:
     return rc
 
 
+def _cmd_enable(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="hedgerow enable",
+        description="Install per-user daemon auto-start service and shell hook.",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="show planned actions only")
+    parser.add_argument(
+        "--shell",
+        choices=("zsh", "bash", "fish", "powershell"),
+        default=None,
+        help="override detected shell",
+    )
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        res = enable_workstation(dry_run=args.dry_run, shell=args.shell)
+    except (ConfigError, OSError) as exc:
+        print(f"hedgerow enable: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    prefix = "[dry-run] " if res.get("dry_run") else ""
+    svc = res.get("service") or {}
+    hook = res.get("shell_hook") or {}
+    print(f"{prefix}service: {svc.get('detail', '')}".rstrip())
+    print(f"{prefix}shell ({res.get('shell')}): {hook.get('detail', '')}".rstrip())
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_agent(argv: list[str]) -> int:
+    from hedgerow.agent_scan import (
+        SUPPORTED_HOOK_AGENTS,
+        AgentScanError,
+        agent_hook_status,
+        install_agent_hook,
+        uninstall_agent_hook,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow agent",
+        description="Install, uninstall, or inspect coding-agent hooks.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    install_p = sub.add_parser("install", help="install agent hook config")
+    install_p.add_argument("agent", choices=SUPPORTED_HOOK_AGENTS)
+    install_p.add_argument("--dry-run", action="store_true")
+    uninstall_p = sub.add_parser("uninstall", help="remove agent hook config")
+    uninstall_p.add_argument("agent", choices=SUPPORTED_HOOK_AGENTS)
+    uninstall_p.add_argument("--dry-run", action="store_true")
+    status_p = sub.add_parser("status", help="show agent hook status")
+    status_p.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "install":
+            res = install_agent_hook(args.agent, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.action == "uninstall":
+            res = uninstall_agent_hook(args.agent, dry_run=args.dry_run)
+            print(json.dumps(res, indent=2))
+            return 0
+        statuses = agent_hook_status()
+    except (AgentScanError, ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow agent {args.action}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(statuses, indent=2))
+        return 0
+    for name, info in statuses.items():
+        state = "installed" if info.get("installed") else "not installed"
+        print(f"{name}: {state} ({info.get('path', '')})")
+    return 0
+
+
+def _cmd_mcp(argv: list[str]) -> int:
+    from hedgerow.mcp_unified import serve_unified_mcp
+
+    argparse.ArgumentParser(
+        prog="hedgerow mcp",
+        description="Start unified Buckthorn, Hayward, and hedgerow_audit MCP stdio server.",
+    ).parse_args(argv)
+    return serve_unified_mcp()
+
+
+def _cmd_mcp_wrap(argv: list[str]) -> int:
+    from hedgerow.mcp_policy import PRESET_NAMES
+    from hedgerow.mcp_proxy import run_mcp_wrap
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow mcp-wrap",
+        description="Wrap a stdio MCP server with poisoning, rug-pull, and policy guards.",
+    )
+    parser.add_argument("--name", dest="server_name", default=None, help="logical server name")
+    parser.add_argument("--mode", choices=("block", "warn"), default="block")
+    parser.add_argument("--pin-file", type=Path, default=None)
+    parser.add_argument("--policy", type=Path, default=None, help="Pinfold guardrails policy file")
+    parser.add_argument("--preset", choices=PRESET_NAMES, default=None, help="built-in preset")
+    parser.add_argument("--reset-pins", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER, help="server command after --")
+    args = parser.parse_args(argv)
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("hedgerow mcp-wrap: missing server command after --", file=sys.stderr)
+        return 2
+    try:
+        return run_mcp_wrap(
+            cmd,
+            server_name=args.server_name,
+            mode=args.mode,
+            pin_file=args.pin_file,
+            policy_path=args.policy,
+            preset=args.preset,
+            reset_pins=args.reset_pins,
+        )
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow mcp-wrap: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_mcp_proxy(argv: list[str]) -> int:
+    from hedgerow.mcp_http_proxy import run_mcp_http_proxy
+    from hedgerow.mcp_policy import PRESET_NAMES
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow mcp-proxy",
+        description="Proxy a Streamable HTTP or SSE MCP server on loopback with runtime guards.",
+    )
+    parser.add_argument("--upstream", required=True, help="upstream http(s) MCP server URL")
+    parser.add_argument("--host", default="127.0.0.1", help="loopback bind host")
+    parser.add_argument("--port", type=int, default=0, help="loopback bind port (0 for random)")
+    parser.add_argument("--name", dest="server_name", default=None, help="logical server name")
+    parser.add_argument("--mode", choices=("block", "warn"), default="block")
+    parser.add_argument("--pin-file", type=Path, default=None)
+    parser.add_argument("--policy", type=Path, default=None, help="Pinfold guardrails policy file")
+    parser.add_argument("--preset", choices=PRESET_NAMES, default=None, help="built-in preset")
+    parser.add_argument(
+        "--allow-private-upstream",
+        action="store_true",
+        help="allow loopback or private upstream MCP hosts",
+    )
+    parser.add_argument("--reset-pins", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        return run_mcp_http_proxy(
+            args.upstream,
+            host=args.host,
+            port=args.port,
+            server_name=args.server_name,
+            mode=args.mode,
+            pin_file=args.pin_file,
+            policy_path=args.policy,
+            preset=args.preset,
+            allow_private_upstream=args.allow_private_upstream,
+            reset_pins=args.reset_pins,
+        )
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow mcp-proxy: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_mcp_policy(argv: list[str]) -> int:
+    from hedgerow.mcp_policy import PRESET_NAMES, starter_policy_json, validate_policy_file
+
+    parser = argparse.ArgumentParser(
+        prog="hedgerow mcp-policy",
+        description="Create or validate pinfold.dev/mcp-guardrails/v1 policy files.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+    init_p = sub.add_parser("init", help="write or print a starter policy file")
+    init_p.add_argument("--profile", choices=PRESET_NAMES, default="balanced")
+    init_p.add_argument("--output", type=Path, default=None)
+    init_p.add_argument("--force", action="store_true")
+
+    check_p = sub.add_parser("check", help="validate an MCP policy YAML/JSON file")
+    check_p.add_argument("path", type=Path)
+    check_p.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "init":
+            content = starter_policy_json(args.profile)
+            if args.output is None:
+                print(content, end="" if content.endswith("\n") else "\n")
+            else:
+                write_private_text(args.output, content, force=args.force, mode=0o600)
+                print(f"wrote {args.output}")
+            return 0
+        summary = validate_policy_file(args.path)
+    except (ConfigError, OSError, ValueError) as exc:
+        print(f"hedgerow mcp-policy {args.action}: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    print(
+        f"ok: schema={summary.get('schema')} profile={summary.get('profile')} "
+        f"default_action={summary.get('default_action')} "
+        f"tools={summary.get('tool_rules')} servers={summary.get('server_rules')} "
+        f"trifecta={summary.get('trifecta_enabled')}"
+    )
+    return 0
+
+
+def _cmd_hook(argv: list[str]) -> int:
+    if argv and argv[0] == "antigravity":
+        from hedgerow.agent_scan import evaluate_antigravity_hook
+
+        max_hook_bytes = 1024 * 1024
+        try:
+            raw = sys.stdin.read(max_hook_bytes + 1)
+            if len(raw) > max_hook_bytes:
+                print(json.dumps({"decision": "deny", "reason": "hook payload exceeds 1 MiB"}))
+                return 0
+            if not raw.strip():
+                print(json.dumps({"decision": "deny", "reason": "empty hook JSON payload"}))
+                return 0
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                print(
+                    json.dumps({"decision": "deny", "reason": "hook payload must be a JSON object"})
+                )
+                return 0
+        except (OSError, ValueError, RecursionError):
+            print(json.dumps({"decision": "deny", "reason": "invalid hook JSON payload"}))
+            return 0
+        print(json.dumps(evaluate_antigravity_hook(payload)))
+        return 0
+    from buckthorn.cli import main as buckthorn_main
+
+    return buckthorn_main(["hook", *argv])
+
+
 def _cmd_audit(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="hedgerow audit",
-        description="Scan model files, lockfiles, and MCP configs in one report.",
+        description="Scan model files, lockfiles, MCP configs, and agent files in one report.",
     )
     parser.add_argument("target", nargs="?", type=Path, default=Path("."))
+    parser.add_argument("--host", action="store_true", help="audit this workstation (read-only)")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--no-config", action="store_true", help="ignore user config.toml")
     parser.add_argument("--format", choices=("text", "json", "sarif"), default="text")
@@ -917,6 +1232,7 @@ def _cmd_audit(argv: list[str]) -> int:
     parser.add_argument("--no-models", action="store_true", help="skip Hayward model scans")
     parser.add_argument("--no-lockfiles", action="store_true", help="skip Buckthorn lockfiles")
     parser.add_argument("--no-mcp", action="store_true", help="skip Buckthorn MCP configs")
+    parser.add_argument("--no-agents", action="store_true", help="skip agent/skill/git-hook scan")
     parser.add_argument("--cache-dir", type=Path, default=None, help="override Buckthorn cache dir")
     parser.add_argument("--no-cache", action="store_true", help="disable Buckthorn download cache")
     parser.add_argument(
@@ -931,29 +1247,67 @@ def _cmd_audit(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         cfg = load_config(args.config, no_config=args.no_config)
-        rc, report = audit_repo(
-            args.target,
-            cfg,
-            offline=args.offline,
-            include_models=not args.no_models,
-            include_lockfiles=not args.no_lockfiles,
-            include_mcp=not args.no_mcp,
-            fail_on=args.fail_on,
-            fail_on_coverage=args.fail_on_coverage,
-            exclude=args.exclude,
-            cache_dir_override=args.cache_dir,
-            no_cache=args.no_cache,
-        )
-    except (ConfigError, AuditError) as exc:
+        if args.host:
+            from hedgerow.host_audit import audit_host
+
+            allowlist_path = cfg.proxy.effective_allowlist(use_default=not cfg.no_config)
+            report = audit_host(offline=args.offline, allowlist_path=allowlist_path)
+            findings = report.get("findings") or []
+            sev_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+            threshold = -1 if args.fail_on == "never" else sev_order[args.fail_on]
+            fails_threshold = any(
+                (not f.get("coverage_gap"))
+                and sev_order.get(str(f.get("severity", "info")).lower(), 9) <= threshold
+                for f in findings
+            )
+            has_gap = any(bool(f.get("coverage_gap")) for f in findings)
+            rc = 1 if (fails_threshold or (args.fail_on_coverage and has_gap)) else 0
+            if args.format == "text":
+                counts = report.get("counts") or {}
+                lines = [
+                    f"host audit: {report.get('verdict')} ({report.get('target')})",
+                    (
+                        f"counts: mcp_configs={counts.get('mcp_configs', 0)} "
+                        f"mcp_servers={counts.get('mcp_servers', 0)} "
+                        f"agent_files={counts.get('agent_files', 0)} "
+                        f"extensions={counts.get('extensions', 0)} "
+                        f"ollama_models={counts.get('ollama_models', 0)}"
+                    ),
+                ]
+                for f in findings:
+                    lines.append(
+                        f"[{str(f.get('severity', 'info')).upper()}] {f.get('rule_id')} "
+                        f"{f.get('target')}: {f.get('message')}"
+                    )
+                rendered = "\n".join(lines) + "\n"
+            elif args.format == "json":
+                rendered = json.dumps(report, indent=2) + "\n"
+            else:
+                rendered = json.dumps(render_sarif(report), indent=2) + "\n"
+        else:
+            rc, report = audit_repo(
+                args.target,
+                cfg,
+                offline=args.offline,
+                include_models=not args.no_models,
+                include_lockfiles=not args.no_lockfiles,
+                include_mcp=not args.no_mcp,
+                include_agents=False if args.no_agents else None,
+                fail_on=args.fail_on,
+                fail_on_coverage=args.fail_on_coverage,
+                exclude=args.exclude,
+                cache_dir_override=args.cache_dir,
+                no_cache=args.no_cache,
+            )
+            if args.format == "text":
+                rendered = render_text(report)
+            elif args.format == "json":
+                rendered = json.dumps(report, indent=2) + "\n"
+            else:
+                rendered = json.dumps(render_sarif(report), indent=2) + "\n"
+    except (ConfigError, AuditError, OSError, ValueError) as exc:
         print(f"hedgerow audit: {exc}", file=sys.stderr)
         return 2
-
-    if args.format == "text":
-        rendered = render_text(report)
-    elif args.format == "json":
-        rendered = json.dumps(report, indent=2) + "\n"
-    else:
-        rendered = json.dumps(render_sarif(report), indent=2) + "\n"
 
     if args.output is not None:
         try:
@@ -987,6 +1341,7 @@ def _cmd_allow(argv: list[str]) -> int:
     add_p.add_argument("--version", default=None)
     add_p.add_argument("--ecosystem", default=None)
     add_p.add_argument("--file", default=None)
+    add_p.add_argument("--expires", default=None, help="duration (e.g. 24h, 7d) or ISO-8601 UTC")
 
     ack_p = sub.add_parser("ack", help="acknowledge a coverage gap pinned by exact sha256")
     _add_common(ack_p)
@@ -995,10 +1350,15 @@ def _cmd_allow(argv: list[str]) -> int:
     ack_p.add_argument("--version", required=True)
     ack_p.add_argument("--sha256", required=True)
     ack_p.add_argument("--reason", required=True)
+    ack_p.add_argument("--expires", default=None, help="duration (e.g. 24h, 7d) or ISO-8601 UTC")
 
     list_p = sub.add_parser("list", help="list allowlist entries")
     _add_common(list_p)
     list_p.add_argument("--json", action="store_true")
+
+    last_p = sub.add_parser("last", help="show the most recent blocked event from audit.jsonl")
+    _add_common(last_p)
+    last_p.add_argument("--json", action="store_true")
 
     rm_p = sub.add_parser("remove", help="remove matching entries")
     _add_common(rm_p)
@@ -1011,7 +1371,61 @@ def _cmd_allow(argv: list[str]) -> int:
     try:
         cfg = load_config(args.config, no_config=args.no_config)
         target = args.allowlist or cfg.proxy.allowlist or (config_dir() / DEFAULT_ALLOWLIST_NAME)
+        if args.action == "last":
+            audit_path = cfg.effective_audit_log() or (state_dir() / "audit.jsonl")
+            ev = last_blocked_event(audit_path)
+            if ev is None:
+                if args.json:
+                    print("null")
+                else:
+                    print("no blocked events found")
+                return 0
+            if args.json:
+                print(json.dumps(ev, indent=2))
+            else:
+                raw_rules = ev.get("rule_ids")
+                raw_rules_list = [str(r) for r in raw_rules] if isinstance(raw_rules, list) else []
+                rules_list = [_sanitize_terminal(r) for r in raw_rules_list]
+                rules = ", ".join(rules_list) or _sanitize_terminal(ev.get("verdict") or "")
+                raw_artifact = str(ev.get("artifact") or "?")
+                raw_eco = str(ev.get("ecosystem") or "")
+                raw_sha = str(ev.get("sha256") or "")
+                artifact = _sanitize_terminal(raw_artifact)
+                eco = _sanitize_terminal(raw_eco)
+                sha = _sanitize_terminal(raw_sha)
+                ts_s = _sanitize_terminal(ev.get("ts", ""))
+                verdict_s = _sanitize_terminal(ev.get("verdict", "?"))
+                print(
+                    f"{ts_s}  {artifact}  "
+                    f"ecosystem={eco or '?'}  verdict={verdict_s}  "
+                    f"rules={rules}" + (f"  sha256={sha}" if sha else "")
+                )
+                first_rule_raw = raw_rules_list[0] if raw_rules_list else "<RULE_ID>"
+                pkg_raw = _clean_package_name(raw_artifact)
+                unsafe_suggest = any(
+                    _has_control_chars(v) for v in (first_rule_raw, pkg_raw, raw_eco, raw_sha)
+                )
+                if not unsafe_suggest:
+                    import shlex
+
+                    q_rule = shlex.quote(first_rule_raw)
+                    q_pkg = shlex.quote(pkg_raw)
+                    if ev.get("verdict") == "not_verified" and raw_sha:
+                        q_sha = shlex.quote(raw_sha)
+                        print(
+                            f"suggest: hedgerow allow ack --rule {q_rule} "
+                            f"--package {q_pkg} --version <VERSION> --sha256 {q_sha} "
+                            '--reason "reviewed" --expires 7d'
+                        )
+                    else:
+                        eco_flag = f" --ecosystem {shlex.quote(raw_eco)}" if raw_eco else ""
+                        print(
+                            f"suggest: hedgerow allow add --rule {q_rule} "
+                            f'--package {q_pkg}{eco_flag} --reason "reviewed" --expires 7d'
+                        )
+            return 0
         if args.action == "add":
+            expires_at = parse_expires(args.expires)
             entry = add_allow_entry(
                 target,
                 rule=args.rule,
@@ -1020,10 +1434,12 @@ def _cmd_allow(argv: list[str]) -> int:
                 version=args.version,
                 ecosystem=args.ecosystem,
                 file=args.file,
+                expires_at=expires_at,
             )
             print(f"added allow entry to {target}: {entry['rule']} {entry['package']}")
-            _warn_daemon_reload()
+            _reload_or_warn_daemon()
         elif args.action == "ack":
+            expires_at = parse_expires(args.expires)
             entry = add_ack_entry(
                 target,
                 rule=args.rule,
@@ -1031,9 +1447,10 @@ def _cmd_allow(argv: list[str]) -> int:
                 version=args.version,
                 sha256=args.sha256,
                 reason=args.reason,
+                expires_at=expires_at,
             )
             print(f"added ack entry to {target}: {entry['rule']} {entry['package']}")
-            _warn_daemon_reload()
+            _reload_or_warn_daemon()
         elif args.action == "list":
             doc = list_entries(target)
             if args.json:
@@ -1044,11 +1461,13 @@ def _cmd_allow(argv: list[str]) -> int:
                     f"{len(doc['acknowledge_unverified'])} acknowledge_unverified"
                 )
                 for e in doc["allow"]:
-                    print(f"  [allow] {e['rule']} {e['package']} ({e['reason']})")
+                    exp = f" expires={e['expires_at']}" if e.get("expires_at") else ""
+                    print(f"  [allow] {e['rule']} {e['package']} ({e['reason']}){exp}")
                 for e in doc["acknowledge_unverified"]:
+                    exp = f" expires={e['expires_at']}" if e.get("expires_at") else ""
                     print(
                         f"  [ack]   {e['rule']} {e['package']}=={e['version']} "
-                        f"{e['sha256'][:12]} ({e['reason']})"
+                        f"{e['sha256'][:12]} ({e['reason']}){exp}"
                     )
         else:
             removed = remove_entries(
@@ -1059,7 +1478,7 @@ def _cmd_allow(argv: list[str]) -> int:
                 sha256=args.sha256,
             )
             print(f"removed {removed} entry(s) from {target}")
-            _warn_daemon_reload()
+            _reload_or_warn_daemon()
         return 0
     except (ConfigError, OSError) as exc:
         print(f"hedgerow allow {args.action}: {exc}", file=sys.stderr)
@@ -1114,12 +1533,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if head == "run":
         return _run(rest)
+    if head == "enable":
+        return _cmd_enable(rest)
     if head == "init":
         return _cmd_init(rest)
     if head == "audit":
         return _cmd_audit(rest)
     if head == "allow":
         return _cmd_allow(rest)
+    if head == "agent":
+        return _cmd_agent(rest)
     if head == "cache":
         return _cmd_cache(rest)
     if head == "up":
@@ -1144,6 +1567,16 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_shell_status(rest)
     if head == "service":
         return _cmd_service(rest)
+    if head == "mcp":
+        return _cmd_mcp(rest)
+    if head == "mcp-wrap":
+        return _cmd_mcp_wrap(rest)
+    if head == "mcp-proxy":
+        return _cmd_mcp_proxy(rest)
+    if head == "mcp-policy":
+        return _cmd_mcp_policy(rest)
+    if head == "hook":
+        return _cmd_hook(rest)
     if head == "config":
         return _cmd_config(rest)
     if head == "log":

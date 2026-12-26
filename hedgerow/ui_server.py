@@ -35,11 +35,18 @@ from buckthorn.findings import COVERAGE_RULE_IDS
 from hayward.findings import is_coverage_gap
 from hayward.scanner import ModelFileScanner
 
+from hedgerow.agent_scan import (
+    AgentScanError,
+    agent_hook_status,
+    install_agent_hook,
+    uninstall_agent_hook,
+)
 from hedgerow.allow import (
     DEFAULT_ALLOWLIST_NAME,
     add_ack_entry,
     add_allow_entry,
     list_entries,
+    parse_expires,
     remove_entries,
 )
 from hedgerow.audit import AuditError, audit_repo, render_sarif
@@ -54,7 +61,7 @@ from hedgerow.config import (
     update_user_config,
 )
 from hedgerow.daemon import (
-    BYPASS_ENV_VARS,
+    _bypass_vars,
     _state_nonce,
     cache_clear,
     cache_status,
@@ -70,6 +77,7 @@ from hedgerow.daemon import (
     run_doctor,
     shell_install,
 )
+from hedgerow.host_audit import audit_host
 from hedgerow.service import service_restart_if_active
 
 MAX_JSON_BODY_BYTES = 64 * 1024
@@ -140,7 +148,7 @@ _MODEL_SUFFIXES = (
 )
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_VALID_SHELLS = frozenset({"zsh", "bash", "fish", "powershell", "claude-code"})
+_VALID_SHELLS = frozenset({"zsh", "bash", "fish", "powershell", "claude-code", "antigravity"})
 _WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -414,7 +422,32 @@ def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any
 def _collect_ui_shells() -> dict[str, Any]:
     data = collect_shell_status()
     targets = list(data.get("targets") or [])
-    return {"targets": targets, "bypass_env": [k for k in BYPASS_ENV_VARS if os.environ.get(k)]}
+    seen_ids = {str(t.get("id") or "") for t in targets}
+    if "antigravity" not in seen_ids:
+        hooks = agent_hook_status()
+        info = hooks.get("antigravity") or {}
+        installed = bool(info.get("installed"))
+        err = info.get("error")
+        if err:
+            status = "unavailable"
+            detail = str(err)
+        elif installed:
+            status = "connected"
+            detail = "hedgerow agent hook installed"
+        else:
+            status = "not_connected"
+            detail = "hook not installed"
+        targets.append(
+            {
+                "id": "antigravity",
+                "name": "Antigravity",
+                "kind": "agent",
+                "status": status,
+                "path": str(info.get("path") or ""),
+                "detail": detail,
+            }
+        )
+    return {"targets": targets, "bypass_env": _bypass_vars(os.environ)}
 
 
 def _claude_settings_path() -> Path:
@@ -525,6 +558,7 @@ class UIServerState:
         self.max_upload_bytes = max_upload_bytes
         self.work_sem = threading.BoundedSemaphore(concurrency_limit)
         self.upload_sem = threading.BoundedSemaphore(UPLOAD_CONCURRENCY_LIMIT)
+        self.host_audit_sem = threading.BoundedSemaphore(1)
         self.daemon_lock = threading.Lock()
         self._lock = threading.Lock()
         self._bootstrap_token = secrets.token_urlsafe(32)
@@ -994,6 +1028,16 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 ui_state.upload_sem.release()
             return
 
+        if path == "/api/audit-host":
+            if not ui_state.host_audit_sem.acquire(blocking=False):
+                self._send_json(503, {"error": "host audit already running, retry shortly"})
+                return
+            try:
+                self._handle_audit_host()
+            finally:
+                ui_state.host_audit_sem.release()
+            return
+
         if not ui_state.work_sem.acquire(blocking=False):
             self._send_json(503, {"error": "server busy, retry shortly"})
             return
@@ -1053,6 +1097,28 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
         self._send_json(status, payload)
+
+    def _handle_audit_host(self) -> None:
+        ui_state = self.server.ui_state
+        cfg = ui_state.current_config()
+        body, err_status, err_msg = self._read_json_body()
+        if err_status is not None or body is None:
+            self._send_json(err_status or 400, {"error": err_msg or "invalid body"})
+            return
+        raw_offline = body.get("offline", True)
+        if not isinstance(raw_offline, bool):
+            self._send_json(400, {"error": "offline must be a boolean"})
+            return
+        allowlist_path = cfg.proxy.effective_allowlist(use_default=not cfg.no_config)
+        try:
+            report = audit_host(offline=raw_offline, allowlist_path=allowlist_path)
+        except (AuditError, ConfigError, ValueError):
+            self._send_json(400, {"error": "host audit failed due to invalid configuration"})
+            return
+        except OSError:
+            self._send_json(500, {"error": "host audit failed"})
+            return
+        self._send_json(200, report)
 
     def _handle_gated_post(self, path: str) -> None:
         ui_state = self.server.ui_state
@@ -1121,6 +1187,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 version = _validate_optional_str(body, "version")
                 ecosystem = _validate_optional_str(body, "ecosystem")
                 file_val = _validate_optional_str(body, "file")
+                expires_raw = _validate_optional_str(body, "expires_at") or _validate_optional_str(
+                    body, "expires"
+                )
+                expires_at = parse_expires(expires_raw)
                 if rule in COVERAGE_RULE_IDS:
                     raise ConfigError(
                         f"{rule} is a coverage gap and must use hash-pinned acknowledge_unverified"
@@ -1133,8 +1203,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     version=version,
                     ecosystem=ecosystem,
                     file=file_val,
+                    expires_at=expires_at,
                 )
-            except (ValueError, ConfigError, OSError) as exc:
+            except (ValueError, OverflowError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
             restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
@@ -1156,6 +1227,10 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 version = _validate_nonempty_str(body, "version")
                 sha256_val = _validate_nonempty_str(body, "sha256")
                 reason = _validate_nonempty_str(body, "reason")
+                expires_raw = _validate_optional_str(body, "expires_at") or _validate_optional_str(
+                    body, "expires"
+                )
+                expires_at = parse_expires(expires_raw)
                 entry = add_ack_entry(
                     target,
                     rule=rule,
@@ -1163,8 +1238,9 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     version=version,
                     sha256=sha256_val,
                     reason=reason,
+                    expires_at=expires_at,
                 )
-            except (ValueError, ConfigError, OSError) as exc:
+            except (ValueError, OverflowError, ConfigError, OSError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
             restarted, restart_error = _restart_daemon_if_running(ui_state, cfg)
@@ -1250,7 +1326,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if shell not in _VALID_SHELLS:
                 self._send_json(400, {"error": f"unsupported shell: {shell}"})
                 return
-            uninstall = bool(body.get("uninstall", False))
+            raw_uninstall = body.get("uninstall", False)
+            if not isinstance(raw_uninstall, bool):
+                self._send_json(400, {"error": "uninstall must be a boolean"})
+                return
+            uninstall = raw_uninstall
             if shell == "claude-code":
                 action = "uninstall" if uninstall else "install"
                 rc, msg = _run_capture_hook(action, dry_run=True)
@@ -1258,6 +1338,18 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     200 if rc in (0, 1) else 400,
                     {"ok": rc in (0, 1), "shell": shell, "diff": msg},
                 )
+                return
+            if shell == "antigravity":
+                try:
+                    if uninstall:
+                        res = uninstall_agent_hook(shell, dry_run=True)
+                    else:
+                        res = install_agent_hook(shell, dry_run=True)
+                    diff = str(res.get("diff") or "") or json.dumps(res, indent=2)
+                except (AgentScanError, ConfigError, OSError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "shell": shell, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "shell": shell, "diff": diff})
                 return
             rc, diff = shell_install(shell, uninstall=uninstall, dry_run=True)
             self._send_json(200 if rc == 0 else 400, {"ok": rc == 0, "shell": shell, "diff": diff})
@@ -1272,7 +1364,11 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
             if shell not in _VALID_SHELLS:
                 self._send_json(400, {"error": f"unsupported shell: {shell}"})
                 return
-            uninstall = bool(body.get("uninstall", False))
+            raw_uninstall = body.get("uninstall", False)
+            if not isinstance(raw_uninstall, bool):
+                self._send_json(400, {"error": "uninstall must be a boolean"})
+                return
+            uninstall = raw_uninstall
             if shell == "claude-code":
                 action = "uninstall" if uninstall else "install"
                 rc, msg = _run_capture_hook(action, dry_run=False)
@@ -1280,6 +1376,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     200 if rc == 0 else 400,
                     {"ok": rc == 0, "shell": shell, "message": msg},
                 )
+                return
+            if shell == "antigravity":
+                try:
+                    if uninstall:
+                        res = uninstall_agent_hook(shell)
+                        msg = f"removed {shell} hook from {res.get('path', '')}"
+                    else:
+                        res = install_agent_hook(shell, dry_run=False)
+                        msg = f"installed {shell} hook in {res.get('path', '')}"
+                except (AgentScanError, ConfigError, OSError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "shell": shell, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "shell": shell, "message": msg})
                 return
             rc, msg = shell_install(shell, uninstall=uninstall, dry_run=False)
             self._send_json(

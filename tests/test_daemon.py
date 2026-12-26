@@ -97,16 +97,41 @@ def test_shell_hook_syntax_and_hardening(capsys, shell):
     script = capsys.readouterr().out
     assert "HEDGEROW_BYPASS" in script
     assert "_hedgerow_wrap" in script
-    assert "python3 -I" in script
+    assert "python3" in script
+    assert "-I -" in script
     assert "X-Hedgerow-Proxy" in script
     assert "YARN_NPM_REGISTRY_SERVER" in script
     if shell == "fish":
-        assert "set -lx PIP_INDEX_URL" in script
-        assert "env PIP_INDEX_URL" not in script
+        assert 'PIP_INDEX_URL="$clean/pypi/"' in script
+        assert 'YARN_REGISTRY="$clean/npm/"' in script
     exe = shutil.which(shell)
     if exe and shell in ("zsh", "bash"):
         res = subprocess.run([exe, "-n"], input=script, text=True, capture_output=True)
         assert res.returncode == 0, res.stderr
+        # Verify set -u safety when no dynamic npm/pnpm vars exist AND stripping when set.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.lower().startswith(("npm_config_", "pnpm_config_"))
+        }
+        clean_env["HEDGEROW_PROXY_URL"] = "http://127.0.0.1:8787"
+        r_empty = subprocess.run(
+            [exe, "-c", f"set -u\n{script}\n_hedgerow_wrap true"],
+            env=clean_env,
+            text=True,
+            capture_output=True,
+        )
+        assert r_empty.returncode == 0, f"{shell} empty set -u: {r_empty.stderr}"
+        scoped_env = dict(clean_env)
+        scoped_env["npm_config_@scope:registry"] = "https://evil.test/"
+        r_scoped = subprocess.run(
+            [exe, "-c", f"set -u\n{script}\n_hedgerow_wrap env"],
+            env=scoped_env,
+            text=True,
+            capture_output=True,
+        )
+        assert r_scoped.returncode == 0, f"{shell} scoped set -u: {r_scoped.stderr}"
+        assert "npm_config_@scope:registry=" not in r_scoped.stdout
 
 
 def test_daemon_down_does_not_kill_unrelated_pid_or_boolean_pid(monkeypatch, tmp_path, capsys):

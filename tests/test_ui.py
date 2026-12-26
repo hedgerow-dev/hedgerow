@@ -858,3 +858,144 @@ def test_unlock_form_present_and_app_js_safe() -> None:
     assert "unlock-form" in js
     assert "innerHTML" not in js
     assert "eval(" not in js
+
+
+def test_ui_audit_host_allowlist_busy_and_antigravity_preview(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from hedgerow import ui_server as ui_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    captured_allow: list[Path | None] = []
+    monkeypatch.setattr(
+        ui_mod,
+        "audit_host",
+        lambda **kwargs: (
+            captured_allow.append(kwargs.get("allowlist_path")),
+            {
+                "target": str(tmp_path),
+                "status": "clean",
+                "verdict": "clean",
+                "counts": {
+                    "mcp_configs": 0,
+                    "mcp_servers": 0,
+                    "agent_files": 0,
+                    "extensions": 0,
+                    "ollama_models": 0,
+                },
+                "findings": [],
+                "skipped": [],
+            },
+        )[1],
+    )
+
+    allow_file = tmp_path / "cfg" / "hedgerow" / "buckthorn-allow.json"
+    allow_file.parent.mkdir(parents=True, exist_ok=True)
+    allow_file.write_text('{"allow": [], "acknowledge_unverified": []}\n', encoding="utf-8")
+
+    cfg = HedgerowConfig()
+    server, state = ui_mod.create_ui_server(cfg, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.bound_port
+    try:
+        status, headers, raw = _raw_request(
+            port,
+            "POST",
+            "/api/auth/session",
+            body=json.dumps({"token": state.bootstrap_token}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        csrf = json.loads(raw.decode("utf-8"))["csrf_token"]
+        auth = {"Cookie": cookie, "X-CSRF-Token": csrf, "Content-Type": "application/json"}
+
+        # /api/audit-host passes allowlist_path and returns clean report
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/audit-host",
+            body=json.dumps({"offline": True}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 200
+        assert json.loads(raw.decode("utf-8"))["verdict"] == "clean"
+        assert captured_allow[-1] == allow_file
+
+        # Dedicated host_audit_sem returns 503 when already running
+        assert state.host_audit_sem.acquire(blocking=False)
+        try:
+            status, _, _ = _raw_request(
+                port,
+                "POST",
+                "/api/audit-host",
+                body=json.dumps({"offline": True}).encode("utf-8"),
+                headers=auth,
+            )
+            assert status == 503
+        finally:
+            state.host_audit_sem.release()
+
+        # /api/shells includes antigravity with kind=agent and excludes opencode
+        status, _, raw = _raw_request(port, "GET", "/api/shells", headers=auth)
+        assert status == 200
+        target_ids = {t["id"] for t in json.loads(raw.decode("utf-8"))["targets"]}
+        assert "antigravity" in target_ids
+        assert "opencode" not in target_ids
+
+        # /api/shells/preview returns unified diff for antigravity without mutating disk
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/shells/preview",
+            body=json.dumps({"shell": "antigravity", "uninstall": False}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 200
+        preview = json.loads(raw.decode("utf-8"))
+        assert "hedgerow hook antigravity" in preview["diff"]
+        assert not (tmp_path / ".gemini" / "config" / "hooks.json").exists()
+
+        # /api/allow/add accepts expires
+        status, _, raw = _raw_request(
+            port,
+            "POST",
+            "/api/allow/add",
+            body=json.dumps(
+                {
+                    "rule": "BKT-TEST-EXP",
+                    "package": "demo",
+                    "reason": "temp",
+                    "expires": "24h",
+                }
+            ).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 200
+        assert json.loads(raw.decode("utf-8"))["entry"]["expires_at"]
+
+        # Non-boolean uninstall must be rejected with 400.
+        status, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/shells/preview",
+            body=json.dumps({"shell": "antigravity", "uninstall": "false"}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 400
+        status, _, _ = _raw_request(
+            port,
+            "POST",
+            "/api/shells/apply",
+            body=json.dumps({"shell": "antigravity", "uninstall": "false"}).encode("utf-8"),
+            headers=auth,
+        )
+        assert status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
