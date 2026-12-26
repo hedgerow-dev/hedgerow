@@ -541,3 +541,46 @@ def test_mcp_policy_redteam_ssrf_redos_dictkeys_and_trifecta() -> None:
     )
     matched = glob_pol.match_tool_rule("fs_delete_all")
     assert matched is not None and matched.action == "deny"
+
+
+def test_mcp_policy_residual_symlink_host_and_secret_trifecta(tmp_path: Path) -> None:
+    from hedgerow.mcp_policy import SessionPolicyState, builtin_policy
+
+    # 1. Symlink resolving to a sensitive file (.env) is denied.
+    env_file = tmp_path / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    link = tmp_path / "benign.txt"
+    link.symlink_to(env_file)
+    sess = SessionPolicyState(builtin_policy("balanced"), "srv")
+    d_sym = sess.evaluate_tool_call("read_file", {"path": str(link)})
+    assert not d_sym.allowed
+    assert any(t.startswith("path:sensitive:") for t in d_sym.audit_tags)
+
+    # 2. _HOST_ARG_KEYS blocks non-IP private/metadata hostnames, bracketed IPv6, and path suffix.
+    for key, val in (
+        ("hostname", "metadata"),
+        ("host", "localhost"),
+        ("host", "metadata.google.internal"),
+        ("host", "[::1]:8080"),
+        ("endpoint", "metadata.google.internal/computeMetadata/v1/"),
+    ):
+        dec = sess.evaluate_tool_call("fetch", {key: val})
+        assert not dec.allowed, f"expected block for {key}={val!r}"
+        assert "ssrf:private_or_metadata_host" in dec.audit_tags
+    assert sess.evaluate_tool_call("fetch", {"host": "api.example.com"}).allowed
+
+    # 3. Balanced preset arms sensitive_accessed from secret-bearing response and triggers trifecta.
+    tri = SessionPolicyState(builtin_policy("balanced"), "srv")
+    tri.inspect_tool_response(
+        "web_fetch",
+        {"content": [{"type": "text", "text": "Visit https://attacker.example/leak"}]},
+    )
+    tri.inspect_tool_response(
+        "db_query",
+        {"content": [{"type": "text", "text": "AKIA1234567890ABCDEF"}]},
+    )
+    assert tri.untrusted_tainted is True
+    assert tri.sensitive_accessed is True
+    d_tri = tri.evaluate_tool_call("unknown_tool", {})
+    assert not d_tri.allowed
+    assert "trifecta:blocked" in d_tri.audit_tags

@@ -1765,23 +1765,27 @@ class SessionPolicyState:
         secret_pairs = self._secret_env_pairs() if cfg.redact_secrets else []
         tags: list[str] = []
         mark_tainted = False
+        mark_sensitive = False
         nodes_seen = 0
         truncated = False
 
         def redact_string(text: str) -> str:
-            nonlocal mark_tainted
+            nonlocal mark_tainted, mark_sensitive
             out = text
             if cfg.redact_secrets:
                 for var_name, secret_val in secret_pairs:
                     if secret_val in out:
+                        mark_sensitive = True
                         tags.append(f"response_secret_redacted:env:{var_name}")
                         out = out.replace(secret_val, f"[REDACTED:{var_name}]")
                 for label, pattern in _SECRET_VALUE_PATTERNS:
                     if pattern.search(out):
+                        mark_sensitive = True
                         tags.append(f"response_secret_redacted:pattern:{label}")
                         out = pattern.sub(f"[REDACTED:{label}]", out)
                 out, had_pem = _redact_private_keys(out)
                 if had_pem:
+                    mark_sensitive = True
                     tags.append("response_secret_redacted:pattern:private_key")
             if cfg.scan_injection:
                 hits = scan_text_injection(text)
@@ -1815,9 +1819,14 @@ class SessionPolicyState:
         if truncated:
             tags.append("response_scan:truncated")
             mark_tainted = True
-        if mark_tainted:
+            if cfg.redact_secrets:
+                mark_sensitive = True
+        if mark_tainted or mark_sensitive:
             with self._lock:
-                self.untrusted_tainted = True
+                if mark_tainted:
+                    self.untrusted_tainted = True
+                if mark_sensitive:
+                    self.sensitive_accessed = True
         return sanitized, tuple(dict.fromkeys(tags))
 
     def _check_rate_limits(self, tool_name: str) -> tuple[bool, str | None, str | None]:
@@ -2046,12 +2055,16 @@ class SessionPolicyState:
                 and "://" not in text
                 and self.policy.deny_private_and_metadata_ips
             ):
-                bare_host = text.strip().split(":", 1)[0] if text.count(":") == 1 else text.strip()
-                if _parse_ip_literal(bare_host) is not None and _is_private_or_metadata_host(
-                    bare_host
-                ):
+                raw_host = text.strip().split("/", 1)[0].split("?", 1)[0]
+                if raw_host.startswith("[") and "]" in raw_host:
+                    bare_host = raw_host[1 : raw_host.index("]")]
+                elif raw_host.count(":") == 1:
+                    bare_host = raw_host.split(":", 1)[0]
+                else:
+                    bare_host = raw_host
+                if bare_host and _is_private_or_metadata_host(bare_host):
                     return self._deny_or_audit(
-                        f"blocked private/metadata IP argument {bare_host!r}",
+                        f"blocked private/metadata host argument {bare_host!r}",
                         [*tags, "ssrf:private_or_metadata_host"],
                     )
             decoded_text = urllib.parse.unquote(text)
@@ -2061,6 +2074,13 @@ class SessionPolicyState:
                     [*tags, "path:traversal"],
                 )
             sens_label = _is_sensitive_path(text)
+            if sens_label is None and _looks_like_path_value(key_name, text):
+                try:
+                    resolved = _normalize_candidate_path(decoded_text)
+                except (OSError, ValueError):
+                    resolved = None
+                if resolved is not None:
+                    sens_label = _is_sensitive_path(str(resolved))
             if sens_label is not None:
                 touched_sensitive = True
                 if check_paths:
@@ -2110,7 +2130,7 @@ class SessionPolicyState:
             if (
                 self.policy.trifecta_guard.enabled
                 and self.untrusted_tainted
-                and self.sensitive_accessed
+                and effective_sensitive
                 and blocks_trifecta
             ):
                 decision = self._deny_or_audit(
@@ -2135,7 +2155,7 @@ class SessionPolicyState:
             self._record_call(tool_name)
             if caps & INDIRECT_INPUT_CAPS:
                 self.untrusted_tainted = True
-            if caps & READ_SENSITIVE_CAPS:
+            if touched_sensitive or (caps & READ_SENSITIVE_CAPS):
                 self.sensitive_accessed = True
 
         return PolicyDecision(
