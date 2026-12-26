@@ -791,6 +791,8 @@ async function handleFolderAudit(evt) {
     state.lastAuditReport = report;
     sarifBtn.disabled = false;
     const findingsCount = (report.findings || []).length;
+    const verdict = String(report.verdict || report.status || "clean");
+    const targetLabel = report.root || report.target || path;
     clearNode(panel);
     panel.appendChild(
       el(
@@ -799,8 +801,8 @@ async function handleFolderAudit(evt) {
         el(
           "div",
           { className: "button-row" },
-          el("span", { className: `badge badge-${report.verdict}`, text: report.verdict.replace(/_/g, " ") }),
-          el("strong", { className: "mono", text: report.root })
+          el("span", { className: `badge badge-${verdict}`, text: verdict.replace(/_/g, " ") }),
+          el("strong", { className: "mono", text: targetLabel })
         ),
         el("span", {
           className: "meta-text tabular",
@@ -851,6 +853,91 @@ async function handleFolderAudit(evt) {
     }
   } catch (err) {
     sarifBtn.disabled = true;
+    clearNode(panel);
+    panel.appendChild(el("div", { className: "badge badge-fail", text: err.message }));
+  }
+}
+
+async function handleHostAudit() {
+  const panel = document.getElementById("audit-result");
+  const sarifBtn = document.getElementById("audit-sarif-btn");
+  clearNode(panel);
+  panel.hidden = false;
+  sarifBtn.disabled = true;
+  panel.appendChild(el("div", { className: "meta-text", text: "Auditing this machine..." }));
+  const onlineCheck = document.getElementById("audit-online-check");
+  const offline = !(onlineCheck && onlineCheck.checked);
+  try {
+    const report = await apiPost("/api/audit-host", { offline });
+    state.lastAuditReport = report;
+    const findingsCount = (report.findings || []).length;
+    const verdict = String(report.verdict || report.status || "clean");
+    const counts = report.counts || {};
+    clearNode(panel);
+    panel.appendChild(
+      el(
+        "div",
+        { className: "card-header" },
+        el(
+          "div",
+          { className: "button-row" },
+          el("span", { className: `badge badge-${verdict}`, text: verdict.replace(/_/g, " ") }),
+          el("strong", { className: "mono", text: report.target || "This machine" })
+        ),
+        el("span", {
+          className: "meta-text tabular",
+          text: `${findingsCount} ${findingsCount === 1 ? "finding" : "findings"}`,
+        })
+      )
+    );
+    panel.appendChild(
+      el("p", {
+        className: "meta-text tabular",
+        text: `MCP configs: ${counts.mcp_configs || 0}, MCP servers: ${counts.mcp_servers || 0}, Agent files: ${counts.agent_files || 0}, Extensions: ${counts.extensions || 0}, Ollama models: ${counts.ollama_models || 0}`,
+      })
+    );
+    if (report.findings && report.findings.length > 0) {
+      const table = el(
+        "table",
+        { className: "data-table" },
+        el(
+          "thead",
+          null,
+          el(
+            "tr",
+            null,
+            el("th", { text: "Rule" }),
+            el("th", { text: "Severity" }),
+            el("th", { text: "Target" }),
+            el("th", { text: "Message" })
+          )
+        )
+      );
+      const tbody = el("tbody");
+      for (const f of report.findings) {
+        tbody.appendChild(
+          el(
+            "tr",
+            null,
+            el("td", { className: "mono col-nowrap", text: f.rule_id }),
+            el("td", null, el("span", { className: "badge", text: f.coverage_gap ? "gap" : f.severity })),
+            el("td", { className: "mono col-nowrap", text: f.target || "" }),
+            el("td", { text: f.message || "" })
+          )
+        );
+      }
+      table.appendChild(tbody);
+      panel.appendChild(table);
+    } else {
+      panel.appendChild(el("p", { className: "meta-text", text: "No findings reported." }));
+    }
+    if (report.skipped && report.skipped.length > 0) {
+      const skippedText = report.skipped
+        .map((s) => (s.reason ? `${s.target} (${s.reason})` : s.target))
+        .join(", ");
+      panel.appendChild(el("p", { className: "meta-text", text: `Skipped: ${skippedText}` }));
+    }
+  } catch (err) {
     clearNode(panel);
     panel.appendChild(el("div", { className: "badge badge-fail", text: err.message }));
   }
@@ -1193,6 +1280,7 @@ function bindEvents() {
   });
 
   document.getElementById("audit-form").addEventListener("submit", handleFolderAudit);
+  document.getElementById("audit-host-btn").addEventListener("click", handleHostAudit);
   document.getElementById("audit-sarif-btn").addEventListener("click", exportSarif);
   document.getElementById("diff-close-btn").addEventListener("click", () => {
     document.getElementById("diff-card").hidden = true;

@@ -5,15 +5,129 @@ from __future__ import annotations
 import json
 import re
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from buckthorn import cli as bkt_cli
 
-from hedgerow.config import ConfigError, _is_within, config_dir, write_private_text
+from hedgerow.config import (
+    ConfigError,
+    _is_within,
+    config_dir,
+    read_audit_events,
+    state_dir,
+    write_private_text,
+)
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DURATION_RE = re.compile(r"^(\d+)([smhdw])$", re.IGNORECASE)
+_DURATION_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_NON_BLOCKING_VERDICTS = frozenset({"", "clean", "cached"})
 DEFAULT_ALLOWLIST_NAME = "buckthorn-allow.json"
+
+
+def parse_expires(value: str | None) -> str | None:
+    """Parse a duration (e.g. 30m, 24h, 7d, 2w) or ISO-8601 timestamp into UTC ISO-8601."""
+    if value is None:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    match = _DURATION_RE.fullmatch(raw)
+    if match:
+        amount = int(match.group(1))
+        if amount <= 0:
+            raise ConfigError(f"expiration duration must be greater than 0: {value!r}")
+        unit = match.group(2).lower()
+        target = datetime.now(UTC) + timedelta(seconds=amount * _DURATION_SECONDS[unit])
+        return target.isoformat()
+    normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ConfigError(
+            f"invalid expires value {value!r} (expected duration like 24h/7d or ISO-8601 timestamp)"
+        ) from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
+
+
+def _is_entry_expired(entry: dict[str, Any], now_utc: datetime) -> bool:
+    """Return True if an entry has an elapsed or malformed expires_at value (fail-closed)."""
+    if "expires_at" not in entry or entry["expires_at"] is None:
+        return False
+    raw = entry["expires_at"]
+    if not isinstance(raw, str):
+        return True
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    normalized = stripped[:-1] + "+00:00" if stripped.endswith(("Z", "z")) else stripped
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC) <= now_utc
+
+
+@overload
+def filter_expired_entries(
+    entries_or_data: list[dict[str, str]],
+    now: datetime | None = None,
+) -> list[dict[str, str]]: ...
+
+
+@overload
+def filter_expired_entries(
+    entries_or_data: dict[str, Any],
+    now: datetime | None = None,
+) -> dict[str, Any]: ...
+
+
+def filter_expired_entries(
+    entries_or_data: list[dict[str, str]] | dict[str, Any],
+    now: datetime | None = None,
+) -> list[dict[str, str]] | dict[str, Any]:
+    """Drop allowlist entries whose expires_at timestamp has passed or is malformed.
+
+    Malformed expires_at values are dropped (fail-closed) so a broken expiration
+    cannot silently turn a temporary exception into a permanent one.
+    """
+    ref_now = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    if isinstance(entries_or_data, dict):
+        result = dict(entries_or_data)
+        for key in ("allow", "acknowledge_unverified"):
+            items = result.get(key)
+            if isinstance(items, list):
+                result[key] = [
+                    e for e in items if isinstance(e, dict) and not _is_entry_expired(e, ref_now)
+                ]
+        return result
+    return [e for e in entries_or_data if not _is_entry_expired(e, ref_now)]
+
+
+def last_blocked_event(path: Path | None = None) -> dict[str, Any] | None:
+    """Return the most recent blocked/held event from audit.jsonl, or None."""
+    target = path if path is not None else state_dir() / "audit.jsonl"
+    events = read_audit_events(target, limit=0)
+    for ev in reversed(events):
+        if ev.get("event") == "block":
+            return ev
+        verdict = str(ev.get("verdict") or "")
+        if verdict and verdict not in _NON_BLOCKING_VERDICTS:
+            return ev
+        blocks = ev.get("blocks")
+        if isinstance(blocks, list) and blocks:
+            for blk in reversed(blocks):
+                if isinstance(blk, dict):
+                    merged = dict(blk)
+                    merged.setdefault("ts", ev.get("ts"))
+                    return merged
+    return None
 
 
 def _load_doc(path: Path) -> dict[str, Any]:
@@ -54,6 +168,7 @@ def add_allow_entry(
     version: str | None = None,
     ecosystem: str | None = None,
     file: str | None = None,
+    expires_at: str | None = None,
 ) -> dict[str, str]:
     doc = _load_doc(path)
     entry: dict[str, str] = {
@@ -67,6 +182,9 @@ def add_allow_entry(
         entry["ecosystem"] = ecosystem.strip()
     if file:
         entry["file"] = file.strip()
+    parsed_expires = parse_expires(expires_at)
+    if parsed_expires is not None:
+        entry["expires_at"] = parsed_expires
     doc["allow"].append(entry)
     _validate_and_save(path, doc)
     return entry
@@ -80,6 +198,7 @@ def add_ack_entry(
     version: str,
     sha256: str,
     reason: str,
+    expires_at: str | None = None,
 ) -> dict[str, str]:
     digest = sha256.strip().lower()
     if not _HEX64_RE.fullmatch(digest):
@@ -92,6 +211,9 @@ def add_ack_entry(
         "sha256": digest,
         "reason": reason.strip(),
     }
+    parsed_expires = parse_expires(expires_at)
+    if parsed_expires is not None:
+        entry["expires_at"] = parsed_expires
     doc["acknowledge_unverified"].append(entry)
     _validate_and_save(path, doc)
     return entry

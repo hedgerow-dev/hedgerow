@@ -35,6 +35,12 @@ from buckthorn.findings import COVERAGE_RULE_IDS
 from hayward.findings import is_coverage_gap
 from hayward.scanner import ModelFileScanner
 
+from hedgerow.agent_scan import (
+    AgentScanError,
+    agent_hook_status,
+    install_agent_hook,
+    uninstall_agent_hook,
+)
 from hedgerow.allow import (
     DEFAULT_ALLOWLIST_NAME,
     add_ack_entry,
@@ -70,6 +76,7 @@ from hedgerow.daemon import (
     run_doctor,
     shell_install,
 )
+from hedgerow.host_audit import audit_host
 from hedgerow.service import service_restart_if_active
 
 MAX_JSON_BODY_BYTES = 64 * 1024
@@ -140,7 +147,9 @@ _MODEL_SUFFIXES = (
 )
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
-_VALID_SHELLS = frozenset({"zsh", "bash", "fish", "powershell", "claude-code"})
+_VALID_SHELLS = frozenset(
+    {"zsh", "bash", "fish", "powershell", "claude-code", "antigravity", "opencode"}
+)
 _WINDOWS_RESERVED_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{i}" for i in range(1, 10)}
@@ -414,6 +423,22 @@ def _scan_uploaded_bytes(filename: str, data: bytes) -> tuple[int, dict[str, Any
 def _collect_ui_shells() -> dict[str, Any]:
     data = collect_shell_status()
     targets = list(data.get("targets") or [])
+    seen_ids = {str(t.get("id") or "") for t in targets}
+    hooks = agent_hook_status()
+    for agent_id, label in (("antigravity", "Antigravity"), ("opencode", "OpenCode")):
+        if agent_id in seen_ids:
+            continue
+        info = hooks.get(agent_id) or {}
+        installed = bool(info.get("installed"))
+        targets.append(
+            {
+                "id": agent_id,
+                "name": label,
+                "status": "connected" if installed else "not_connected",
+                "path": str(info.get("path") or ""),
+                "detail": "hedgerow agent hook installed" if installed else "hook not installed",
+            }
+        )
     return {"targets": targets, "bypass_env": [k for k in BYPASS_ENV_VARS if os.environ.get(k)]}
 
 
@@ -1259,6 +1284,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     {"ok": rc in (0, 1), "shell": shell, "diff": msg},
                 )
                 return
+            if shell in ("antigravity", "opencode"):
+                try:
+                    if uninstall:
+                        res = uninstall_agent_hook(shell, dry_run=True)
+                        diff = json.dumps(res, indent=2)
+                    else:
+                        res = install_agent_hook(shell, dry_run=True)
+                        diff = json.dumps(res, indent=2)
+                except (AgentScanError, ConfigError, OSError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "shell": shell, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "shell": shell, "diff": diff})
+                return
             rc, diff = shell_install(shell, uninstall=uninstall, dry_run=True)
             self._send_json(200 if rc == 0 else 400, {"ok": rc == 0, "shell": shell, "diff": diff})
             return
@@ -1280,6 +1318,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                     200 if rc == 0 else 400,
                     {"ok": rc == 0, "shell": shell, "message": msg},
                 )
+                return
+            if shell in ("antigravity", "opencode"):
+                try:
+                    if uninstall:
+                        res = uninstall_agent_hook(shell)
+                        msg = f"removed {shell} hook from {res.get('path', '')}"
+                    else:
+                        res = install_agent_hook(shell, dry_run=False)
+                        msg = f"installed {shell} hook in {res.get('path', '')}"
+                except (AgentScanError, ConfigError, OSError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "shell": shell, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "shell": shell, "message": msg})
                 return
             rc, msg = shell_install(shell, uninstall=uninstall, dry_run=False)
             self._send_json(
@@ -1332,6 +1383,19 @@ class _UIRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, render_sarif(report))
             else:
                 self._send_json(200, report)
+            return
+
+        if path == "/api/audit-host":
+            raw_offline = body.get("offline", True)
+            if not isinstance(raw_offline, bool):
+                self._send_json(400, {"error": "offline must be a boolean"})
+                return
+            try:
+                report = audit_host(offline=raw_offline)
+            except (AuditError, ConfigError, OSError, ValueError) as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(200, report)
             return
 
         if path == "/api/cache/clear":

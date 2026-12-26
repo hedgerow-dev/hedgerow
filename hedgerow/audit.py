@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from buckthorn import cli as bkt_cli
+from buckthorn import hf as bkt_hf
 from buckthorn import init as bkt_init
 from buckthorn import lock as bkt_lock
 from buckthorn import mcp_config as bkt_mcp
@@ -19,6 +20,8 @@ from hayward.findings import is_coverage_gap
 from hayward.scanner import ModelFileScanner
 
 from hedgerow import __version__
+from hedgerow.agent_scan import scan_agent_files
+from hedgerow.allow import filter_expired_entries
 from hedgerow.config import ConfigError, HedgerowConfig
 from hedgerow.daemon import resolve_osv_snapshot
 
@@ -184,6 +187,7 @@ def audit_repo(
     include_models: bool = True,
     include_lockfiles: bool = True,
     include_mcp: bool = True,
+    include_agents: bool = True,
     fail_on: str = "low",
     fail_on_coverage: bool = False,
     exclude: list[str] | None = None,
@@ -203,17 +207,31 @@ def audit_repo(
     if allowlist_path is not None:
         try:
             allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
+            allow = filter_expired_entries(allow)
+            ack = filter_expired_entries(ack)
         except bkt_cli.InputError as exc:
             raise AuditError(str(exc)) from exc
 
     findings: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
-    counts = {"models": 0, "lockfiles": 0, "mcp_configs": 0}
+    counts = {"models": 0, "lockfiles": 0, "mcp_configs": 0, "agent_files": 0}
 
     if include_models:
         model_count, model_findings = _audit_models(root, list(exclude or ()))
         counts["models"] = model_count
         findings.extend(model_findings)
+        if bkt_hf.is_model_folder(root):
+            try:
+                hf_result = bkt_hf.scan_folder(root)
+                hf_result.path = ""
+                findings.extend(_normalize_bkt_results("hf", ".", [hf_result], allow, ack))
+            except (OSError, ValueError) as exc:
+                skipped.append({"target": ".", "category": "hf", "reason": str(exc)})
+
+    if include_agents:
+        agent_findings, agent_count = scan_agent_files(root, offline=offline)
+        counts["agent_files"] = agent_count
+        findings.extend(agent_findings)
 
     if no_cache:
         cache_dir: Path | None = None
@@ -224,7 +242,14 @@ def audit_repo(
 
     lockfiles, bkt_skipped = bkt_init.find_lockfiles(root) if include_lockfiles else ([], [])
     for rel, why in bkt_skipped:
-        skipped.append({"target": rel, "category": "lockfile", "reason": why})
+        if Path(rel).name in bkt_lock.NUGET_LOCKFILES:
+            if _has_symlink_component(root, rel):
+                skipped.append({"target": rel, "category": "lockfile", "reason": "symlink refused"})
+            else:
+                lockfiles.append(rel)
+        else:
+            skipped.append({"target": rel, "category": "lockfile", "reason": why})
+    lockfiles.sort()
 
     mcp_found, mcp_skipped = _discover_mcp_configs(root) if include_mcp else ([], [])
     skipped.extend(mcp_skipped)
@@ -334,7 +359,8 @@ def render_text(report: dict[str, Any]) -> str:
     header = (
         f"hedgerow audit: {report['verdict'].upper()} "
         f"(models={counts['models']}, lockfiles={counts['lockfiles']}, "
-        f"mcp={counts['mcp_configs']}, findings={len(report['findings'])})"
+        f"mcp={counts['mcp_configs']}, agents={counts.get('agent_files', 0)}, "
+        f"findings={len(report['findings'])})"
     )
     lines = [header]
     for f in report["findings"]:

@@ -130,7 +130,7 @@ def test_audit_merges_lockfile_mcp_and_model_findings(monkeypatch, tmp_path):
     )
     assert rc == 1  # malicious pickle is critical
     assert report["verdict"] == "flagged"
-    assert report["counts"] == {"models": 1, "lockfiles": 1, "mcp_configs": 1}
+    assert report["counts"] == {"models": 1, "lockfiles": 1, "mcp_configs": 1, "agent_files": 0}
     assert {f["category"] for f in report["findings"]} == {"model", "lockfile", "mcp"}
     lock_hit = next(f for f in report["findings"] if f["category"] == "lockfile")
     assert lock_hit["file"] == "uv.lock"

@@ -35,16 +35,20 @@ from buckthorn import osv as bkt_osv
 from buckthorn import proxy as bkt_proxy
 
 from hedgerow import __version__
+from hedgerow.allow import filter_expired_entries
 from hedgerow.config import (
     ConfigError,
     HedgerowConfig,
+    append_audit_event,
     ensure_private_dir,
+    load_config,
     read_audit_events,
     read_regular_file_bytes,
     state_dir,
     write_private_json,
     write_private_text,
 )
+from hedgerow.notify import notify_block
 
 BYPASS_ENV_VARS = (
     "PIP_EXTRA_INDEX_URL",
@@ -52,8 +56,187 @@ BYPASS_ENV_VARS = (
     "PIP_FIND_LINKS",
     "UV_FIND_LINKS",
     "UV_INDEX",
+    "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_USERCONFIG",
+    "PNPM_CONFIG_REGISTRY",
+    "YARN_REGISTRY",
+    "PIP_CONFIG_FILE",
+    "UV_CONFIG_FILE",
+    "UV_INDEX_URL",
 )
-_PROXY_ENV_KEYS = ("PIP_INDEX_URL", "UV_DEFAULT_INDEX", "npm_config_registry", "HF_ENDPOINT")
+_PROXY_ENV_KEYS = (
+    "PIP_INDEX_URL",
+    "UV_DEFAULT_INDEX",
+    "npm_config_registry",
+    "BUN_CONFIG_REGISTRY",
+    "YARN_REGISTRY",
+    "HF_ENDPOINT",
+)
+_HOOK_TOOLS = (
+    "pip",
+    "pip3",
+    "uv",
+    "uvx",
+    "pipx",
+    "npm",
+    "pnpm",
+    "yarn",
+    "npx",
+    "bun",
+    "bunx",
+    "pnpx",
+    "poetry",
+    "pdm",
+    "hf",
+    "huggingface-cli",
+)
+_FASTPATH_SUBCOMMANDS: dict[str, tuple[str, ...]] = {
+    "pip": (
+        "list",
+        "show",
+        "freeze",
+        "check",
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "help",
+        "debug",
+        "hash",
+        "config",
+    ),
+    "pip3": (
+        "list",
+        "show",
+        "freeze",
+        "check",
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "help",
+        "debug",
+        "hash",
+        "config",
+    ),
+    "uv": ("--version", "-V", "--help", "-h", "help", "cache", "python", "version", "self"),
+    "uvx": ("--version", "-V", "--help", "-h"),
+    "pipx": ("--version", "-V", "--help", "-h"),
+    "npm": (
+        "run",
+        "test",
+        "t",
+        "start",
+        "stop",
+        "restart",
+        "build",
+        "ls",
+        "list",
+        "view",
+        "info",
+        "show",
+        "outdated",
+        "audit",
+        "whoami",
+        "config",
+        "root",
+        "prefix",
+        "bin",
+        "version",
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "help",
+    ),
+    "pnpm": (
+        "run",
+        "test",
+        "t",
+        "start",
+        "build",
+        "ls",
+        "list",
+        "view",
+        "info",
+        "outdated",
+        "whoami",
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "help",
+    ),
+    "yarn": (
+        "run",
+        "test",
+        "t",
+        "start",
+        "build",
+        "ls",
+        "list",
+        "view",
+        "info",
+        "outdated",
+        "whoami",
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "help",
+    ),
+    "npx": ("--version", "-v", "-V", "--help", "-h"),
+    "bun": (
+        "run",
+        "test",
+        "t",
+        "start",
+        "build",
+        "ls",
+        "list",
+        "view",
+        "info",
+        "outdated",
+        "whoami",
+        "--version",
+        "-v",
+        "--help",
+        "-h",
+        "help",
+    ),
+    "bunx": ("--version", "-v", "-V", "--help", "-h"),
+    "pnpx": ("--version", "-v", "-V", "--help", "-h"),
+    "poetry": (
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "help",
+        "about",
+        "show",
+        "env",
+        "version",
+        "check",
+        "config",
+        "debug",
+    ),
+    "pdm": (
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "help",
+        "list",
+        "show",
+        "info",
+        "config",
+        "use",
+    ),
+    "hf": ("--help", "-h", "help", "--version", "-V", "whoami", "env"),
+    "huggingface-cli": ("--help", "-h", "help", "--version", "-V", "whoami", "env"),
+}
+_NON_BLOCKING_VERDICTS = frozenset({"", "clean", "cached"})
+_EVENT_POLL_INTERVAL_SECONDS = 0.5
 _MAX_HEALTH_BYTES = 64 * 1024
 _MAX_SHELL_PROFILE_BYTES = 1024 * 1024
 _UNTIL_RE = re.compile(r"^until\s+(\d{1,2}):(\d{2})$", re.IGNORECASE)
@@ -287,6 +470,8 @@ def build_proxy_config(
     allowlist_path = ps.effective_allowlist(use_default=not config.no_config)
     if allowlist_path is not None:
         allow, ack = bkt_cli._load_allowlist_file(allowlist_path)
+        allow = filter_expired_entries(allow)
+        ack = filter_expired_entries(ack)
     kwargs: dict[str, Any] = {
         "pypi_upstream": ps.pypi_upstream,
         "npm_upstream": ps.npm_upstream,
@@ -305,6 +490,95 @@ def build_proxy_config(
     return bkt_proxy.ProxyConfig(**kwargs)
 
 
+def _drain_blocked_events(
+    proxy_state: Any,
+    last_seq: int,
+    audit_path: Path | None,
+    *,
+    notify: bool = True,
+) -> int:
+    """Persist new blocked/held proxy events to audit.jsonl and notify once per event."""
+    if proxy_state is None or not hasattr(proxy_state, "events_since"):
+        return last_seq
+    try:
+        raw = proxy_state.events_since(last_seq)
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        return last_seq
+    if not isinstance(raw, Mapping):
+        return last_seq
+    events = raw.get("events")
+    if not isinstance(events, list):
+        return last_seq
+
+    new_seq = last_seq
+    latest_seq = raw.get("latest_seq")
+    if isinstance(latest_seq, int) and not isinstance(latest_seq, bool) and latest_seq > new_seq:
+        new_seq = latest_seq
+
+    for ev in events:
+        if not isinstance(ev, Mapping):
+            continue
+        seq = ev.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            if seq <= last_seq:
+                continue
+            if seq > new_seq:
+                new_seq = seq
+        verdict = str(ev.get("verdict") or "")
+        if verdict in _NON_BLOCKING_VERDICTS:
+            continue
+        rules_raw = ev.get("rules")
+        rules: list[dict[str, str]] = []
+        rule_ids: list[str] = []
+        if isinstance(rules_raw, list):
+            for item in rules_raw:
+                if not isinstance(item, Mapping):
+                    continue
+                rid = str(item.get("rule_id") or "")
+                if rid:
+                    rule_ids.append(rid)
+                rules.append(
+                    {
+                        "rule_id": rid,
+                        "severity": str(item.get("severity") or ""),
+                        "member": str(item.get("member") or ""),
+                        "message": str(item.get("message") or ""),
+                    }
+                )
+        ecosystem = str(ev.get("ecosystem") or "")
+        artifact = str(ev.get("artifact") or "")
+        sha256 = str(ev.get("sha256") or "")
+        record: dict[str, Any] = {
+            "ts": str(ev.get("ts") or datetime.now(UTC).isoformat()),
+            "event": "block",
+            "source": "daemon",
+            "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else 0,
+            "ecosystem": ecosystem,
+            "artifact": artifact,
+            "sha256": sha256,
+            "verdict": verdict,
+            "rules": rules,
+            "rule_ids": rule_ids,
+            "counts": {
+                "blocked_osv": 1 if verdict == "osv" else 0,
+                "blocked_flagged": 1 if verdict == "flagged" else 0,
+                "blocked_not_verified": 1 if verdict not in ("osv", "flagged") else 0,
+            },
+        }
+        if audit_path is not None:
+            with contextlib.suppress(OSError, ConfigError):
+                append_audit_event(audit_path, record)
+        if notify:
+            title = f"Hedgerow blocked {artifact or 'package'}"
+            parts = [f"verdict: {verdict}"]
+            if ecosystem:
+                parts.append(ecosystem)
+            if rule_ids:
+                parts.append(", ".join(rule_ids[:3]))
+            notify_block(title, " | ".join(parts))
+    return new_seq
+
+
 def serve_daemon(
     config: HedgerowConfig,
     host: str,
@@ -317,7 +591,7 @@ def serve_daemon(
             snap = resolve_osv_snapshot(osv_state)
             nonce = secrets.token_urlsafe(24) if _proxy_supports_nonce() else ""
             proxy_cfg = build_proxy_config(config, snap, auth_nonce=nonce)
-            server, _state, base_url = bkt_proxy.start_server(
+            server, proxy_state, base_url = bkt_proxy.start_server(
                 proxy_cfg,
                 host=host,
                 port=port,
@@ -325,6 +599,16 @@ def serve_daemon(
             )
 
             stop_started = threading.Event()
+            stop_polling = threading.Event()
+            audit_path = config.effective_audit_log()
+            last_seq = 0
+
+            def _poll_events() -> None:
+                nonlocal last_seq
+                while not stop_polling.wait(_EVENT_POLL_INTERVAL_SECONDS):
+                    last_seq = _drain_blocked_events(proxy_state, last_seq, audit_path)
+
+            poller = threading.Thread(target=_poll_events, daemon=True)
 
             def _request_stop(_signum: int, _frame: Any) -> None:
                 if not stop_started.is_set():
@@ -347,9 +631,13 @@ def serve_daemon(
             if nonce:
                 state_payload["nonce"] = nonce
             write_private_json(target_state, state_payload)
+            poller.start()
             try:
                 server.serve_forever()
             finally:
+                stop_polling.set()
+                poller.join(timeout=2.0)
+                last_seq = _drain_blocked_events(proxy_state, last_seq, audit_path)
                 server.server_close()
                 current = _read_raw_state(target_state)
                 if current and current.get("pid") == my_pid:
@@ -844,10 +1132,31 @@ def run_doctor(
     return exit_code, checks
 
 
+def _fastpath_groups() -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+    by_cmds: dict[tuple[str, ...], list[str]] = {}
+    for tool, cmds in _FASTPATH_SUBCOMMANDS.items():
+        by_cmds.setdefault(cmds, []).append(tool)
+    return [(tuple(tools), cmds) for cmds, tools in by_cmds.items()]
+
+
 def render_shell_hook(shell: str) -> str:
-    tools = ("pip", "pip3", "uv", "npm", "pnpm", "yarn", "npx")
+    tools = _HOOK_TOOLS
     unset_args = " ".join(f"-u {k}" for k in BYPASS_ENV_VARS)
+    groups = _fastpath_groups()
     if shell in ("zsh", "bash"):
+        fp_lines: list[str] = [
+            "  if [ $# -gt 0 ]; then",
+            '    case "$tool" in',
+        ]
+        for g_tools, g_cmds in groups:
+            tool_pat = "|".join(g_tools)
+            cmd_pat = "|".join(g_cmds)
+            fp_lines.append(f"      {tool_pat})")
+            fp_lines.append(
+                f'        case "$1" in {cmd_pat}) command "$tool" "$@"; return $? ;; esac'
+            )
+            fp_lines.append("        ;;")
+        fp_lines.extend(["    esac", "  fi"])
         lines = [
             f'# hedgerow shell hook for {shell}. Add: eval "$(hedgerow shell-hook {shell})"',
             "_hedgerow_wrap() {",
@@ -856,9 +1165,20 @@ def render_shell_hook(shell: str) -> str:
             '    command "$tool" "$@"',
             "    return $?",
             "  fi",
+            *fp_lines,
             '  local url="${HEDGEROW_PROXY_URL:-}"',
             '  if [ -z "$url" ]; then',
-            '    local state_file="${XDG_STATE_HOME:-$HOME/.local/state}/hedgerow/daemon.json"',
+            '    local state_base="${XDG_STATE_HOME:-}"',
+            '    if [ -z "$state_base" ] && [ -n "${MSYSTEM:-}" ]'
+            ' && [ -n "${LOCALAPPDATA:-}" ]; then',
+            "      if command -v cygpath >/dev/null 2>&1; then",
+            '        state_base="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null'
+            ' || printf \'%s\' "$LOCALAPPDATA")"',
+            "      else",
+            '        state_base="$LOCALAPPDATA"',
+            "      fi",
+            "    fi",
+            '    local state_file="${state_base:-$HOME/.local/state}/hedgerow/daemon.json"',
             '    if [ -r "$state_file" ] && [ ! -L "$state_file" ]'
             " && command -v python3 >/dev/null 2>&1; then",
             "      url=$(python3 -I - \"$state_file\" <<'PY'",
@@ -876,6 +1196,8 @@ def render_shell_hook(shell: str) -> str:
             '      PIP_INDEX_URL="${url%/}/pypi/" \\',
             '      UV_DEFAULT_INDEX="${url%/}/pypi/" \\',
             '      npm_config_registry="${url%/}/npm/" \\',
+            '      BUN_CONFIG_REGISTRY="${url%/}/npm/" \\',
+            '      YARN_REGISTRY="${url%/}/npm/" \\',
             '      YARN_NPM_REGISTRY_SERVER="${url%/}/npm/" \\',
             '      HF_ENDPOINT="${url%/}/hf" \\',
             '      HF_HUB_DISABLE_XET="1" \\',
@@ -890,6 +1212,19 @@ def render_shell_hook(shell: str) -> str:
         return "\n".join(lines) + "\n"
 
     if shell == "fish":
+        fp_lines = [
+            "    if test (count $rest) -gt 0",
+            "        set -l sub $rest[1]",
+            "        switch $tool",
+        ]
+        for g_tools, g_cmds in groups:
+            tool_pat = " ".join(g_tools)
+            cmd_pat = " ".join(g_cmds)
+            fp_lines.append(f"            case {tool_pat}")
+            fp_lines.append(f"                switch $sub; case {cmd_pat}")
+            fp_lines.append("                    command $tool $rest; return $status")
+            fp_lines.append("                end")
+        fp_lines.extend(["        end", "    end"])
         lines = [
             "# hedgerow shell hook for fish. Add: hedgerow shell-hook fish | source",
             "function _hedgerow_wrap",
@@ -899,6 +1234,7 @@ def render_shell_hook(shell: str) -> str:
             "        command $tool $rest",
             "        return $status",
             "    end",
+            *fp_lines,
             '    set -l url "$HEDGEROW_PROXY_URL"',
             '    if test -z "$url"',
             "        set -l base_state $XDG_STATE_HOME",
@@ -923,6 +1259,8 @@ def render_shell_hook(shell: str) -> str:
             '            set -lx PIP_INDEX_URL "$clean/pypi/"',
             '            set -lx UV_DEFAULT_INDEX "$clean/pypi/"',
             '            set -lx npm_config_registry "$clean/npm/"',
+            '            set -lx BUN_CONFIG_REGISTRY "$clean/npm/"',
+            '            set -lx YARN_REGISTRY "$clean/npm/"',
             '            set -lx YARN_NPM_REGISTRY_SERVER "$clean/npm/"',
             '            set -lx HF_ENDPOINT "$clean/hf"',
             "            set -lx HF_HUB_DISABLE_XET 1",
@@ -939,6 +1277,28 @@ def render_shell_hook(shell: str) -> str:
 
     if shell == "powershell":
         bypass_ps = ", ".join(f'"{k}"' for k in BYPASS_ENV_VARS)
+        fp_lines = [
+            "    if ($rest.Count -gt 0) {",
+            "        $sub = [string]$rest[0]",
+            "        $fast = $false",
+            "        switch -Exact ($tool) {",
+        ]
+        for g_tools, g_cmds in groups:
+            tool_pat = ", ".join(f'"{t}"' for t in g_tools)
+            cmd_pat = ", ".join(f'"{c}"' for c in g_cmds)
+            fp_lines.append(f"            {{ $_ -in @({tool_pat}) }} {{")
+            fp_lines.append(f"                $fast = $sub -cin @({cmd_pat})")
+            fp_lines.append("            }")
+        fp_lines.extend(
+            [
+                "        }",
+                "        if ($fast) {",
+                "            & $orig.Source @rest",
+                "            return",
+                "        }",
+                "    }",
+            ]
+        )
         lines = [
             "# hedgerow shell hook for powershell. Add: "
             "Invoke-Expression (hedgerow shell-hook powershell | Out-String)",
@@ -957,6 +1317,7 @@ def render_shell_hook(shell: str) -> str:
             "        & $orig.Source @rest",
             "        return",
             "    }",
+            *fp_lines,
             "    $url = $env:HEDGEROW_PROXY_URL",
             "    if ([string]::IsNullOrEmpty($url)) {",
             "        $baseState = if (-not [string]::IsNullOrEmpty($env:XDG_STATE_HOME)) {",
@@ -1000,6 +1361,8 @@ def render_shell_hook(shell: str) -> str:
             '            "PIP_INDEX_URL" = "$clean/pypi/"',
             '            "UV_DEFAULT_INDEX" = "$clean/pypi/"',
             '            "npm_config_registry" = "$clean/npm/"',
+            '            "BUN_CONFIG_REGISTRY" = "$clean/npm/"',
+            '            "YARN_REGISTRY" = "$clean/npm/"',
             '            "YARN_NPM_REGISTRY_SERVER" = "$clean/npm/"',
             '            "HF_ENDPOINT" = "$clean/hf"',
             '            "HF_HUB_DISABLE_XET" = "1"',
@@ -1036,6 +1399,28 @@ def render_shell_hook(shell: str) -> str:
     raise ValueError(f"unsupported shell: {shell}")
 
 
+def _powershell_profile_candidates(home: Path | None = None) -> list[Path]:
+    """Return candidate PowerShell profile paths (PS 7+ and 5.1, respecting OneDrive)."""
+    base = (home or Path.home()).expanduser()
+    doc_roots: list[Path] = []
+    if home is None:
+        for env_name in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            raw = os.environ.get(env_name, "").strip()
+            if raw:
+                doc_roots.append(Path(raw).expanduser() / "Documents")
+    doc_roots.append(base / "Documents")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for docs in doc_roots:
+        for subdir in ("PowerShell", "WindowsPowerShell"):
+            p = docs / subdir / "Microsoft.PowerShell_profile.ps1"
+            if p not in seen:
+                seen.add(p)
+                candidates.append(p)
+    return candidates
+
+
 def _default_shell_profile(shell: str, home: Path | None = None) -> Path:
     base = (home or Path.home()).expanduser()
     if shell == "zsh":
@@ -1048,7 +1433,14 @@ def _default_shell_profile(shell: str, home: Path | None = None) -> Path:
         env_profile = os.environ.get("PROFILE", "").strip()
         if env_profile and home is None:
             return Path(env_profile).expanduser()
-        return base / "Documents" / "PowerShell" / "Microsoft.PowerShell_profile.ps1"
+        candidates = _powershell_profile_candidates(home)
+        for cand in candidates:
+            if cand.is_symlink() or cand.exists():
+                return cand
+        for cand in candidates:
+            if cand.parent.is_symlink() or cand.parent.exists():
+                return cand
+        return candidates[0]
     raise ValueError(f"unsupported shell: {shell}")
 
 
@@ -1348,3 +1740,132 @@ def cache_clear(config: HedgerowConfig) -> dict[str, Any]:
             with contextlib.suppress(OSError):
                 dp.rmdir()
     return {"path": str(target), "removed_files": removed, "freed_bytes": freed}
+
+
+def _detect_default_shell() -> str:
+    raw = os.environ.get("SHELL", "").strip()
+    if raw:
+        name = Path(raw).name.lower()
+        if name in ("zsh", "bash", "fish"):
+            return name
+    if os.name == "nt" or sys.platform == "win32":
+        return "powershell"
+    for cand in ("zsh", "bash", "fish"):
+        if shutil.which(cand) is not None:
+            return cand
+    if shutil.which("pwsh") is not None or shutil.which("powershell") is not None:
+        return "powershell"
+    return "bash"
+
+
+def reload_daemon_if_running(home: Path | None = None) -> dict[str, Any]:
+    """Reload the active Hedgerow daemon (via OS service manager or stop+start)."""
+    from hedgerow.service import service_restart_if_active
+
+    handled, svc_rc, svc_msg = service_restart_if_active(home=home)
+    if handled:
+        return {
+            "running": True,
+            "reloaded": svc_rc == 0,
+            "method": "service",
+            "returncode": svc_rc,
+            "detail": svc_msg,
+        }
+
+    st = read_daemon_state()
+    if st is None:
+        return {
+            "running": False,
+            "reloaded": False,
+            "method": "none",
+            "returncode": 0,
+            "detail": "hedgerow daemon is not running",
+        }
+    url = str(st.get("url", ""))
+    if not url or query_health(url, timeout=1.0, nonce=_state_nonce(st)) is None:
+        return {
+            "running": False,
+            "reloaded": False,
+            "method": "none",
+            "returncode": 0,
+            "detail": "hedgerow daemon is not running",
+        }
+
+    cfg_src_raw = st.get("config_source")
+    explicit_cfg: Path | None = None
+    if isinstance(cfg_src_raw, str) and cfg_src_raw.strip():
+        candidate = Path(cfg_src_raw)
+        if candidate.is_file() and not candidate.is_symlink():
+            explicit_cfg = candidate
+    try:
+        cfg = load_config(explicit_cfg)
+    except ConfigError as exc:
+        return {
+            "running": True,
+            "reloaded": False,
+            "method": "restart",
+            "returncode": 2,
+            "detail": str(exc),
+        }
+
+    down_rc, down_msg = daemon_down()
+    if down_rc != 0:
+        return {
+            "running": True,
+            "reloaded": False,
+            "method": "restart",
+            "returncode": down_rc,
+            "detail": down_msg,
+        }
+    up_rc, up_msg = daemon_up(cfg, explicit_config=explicit_cfg)
+    return {
+        "running": True,
+        "reloaded": up_rc == 0,
+        "method": "restart",
+        "returncode": up_rc,
+        "detail": up_msg,
+    }
+
+
+def enable_workstation(
+    *,
+    dry_run: bool = False,
+    home: Path | None = None,
+    shell: str | None = None,
+) -> dict[str, Any]:
+    """Install the per-user daemon service and shell hook (or preview when dry_run=True)."""
+    from hedgerow.service import service_install
+
+    if shell is None or shell == "auto":
+        chosen_shell = _detect_default_shell()
+    else:
+        chosen_shell = shell.strip().lower()
+    if chosen_shell not in ("zsh", "bash", "fish", "powershell"):
+        return {
+            "ok": False,
+            "dry_run": dry_run,
+            "shell": chosen_shell,
+            "service": {"ok": False, "returncode": 2, "detail": "skipped (unsupported shell)"},
+            "shell_hook": {
+                "ok": False,
+                "returncode": 2,
+                "path": None,
+                "detail": f"unsupported shell: {chosen_shell}",
+            },
+        }
+
+    svc_rc, svc_msg = service_install(dry_run=dry_run, home=home)
+    profile_path = _default_shell_profile(chosen_shell, home=home)
+    shell_rc, shell_msg = shell_install(chosen_shell, dry_run=dry_run, path=profile_path)
+    return {
+        "ok": svc_rc == 0 and shell_rc == 0,
+        "dry_run": dry_run,
+        "shell": chosen_shell,
+        "service": {"ok": svc_rc == 0, "returncode": svc_rc, "detail": svc_msg},
+        "shell_hook": {
+            "ok": shell_rc == 0,
+            "returncode": shell_rc,
+            "path": str(profile_path),
+            "detail": shell_msg,
+        },
+    }

@@ -420,4 +420,10 @@ def service_restart_if_active(
             runner, ["launchctl", "kickstart", "-k", f"{_launchd_domain()}/{_LAUNCHD_LABEL}"]
         )
         return True, rc, msg
+    if plat == "windows":
+        from hedgerow.daemon import daemon_down
+
+        daemon_down()
+        rc, msg = _run_cmd(runner, ["schtasks", "/Run", "/TN", _WIN_TASK_NAME])
+        return True, rc, msg
     return False, 0, ""
