@@ -162,7 +162,7 @@ class GuardSettings:
     mode: str = "block"
     fail_on: str = "high"
     strict: bool = False
-    vet_remote_code: bool = True
+    vet_remote_code: bool = False
     remote_code: list[str] = field(default_factory=list)
 
 
@@ -238,7 +238,7 @@ enabled = true
 mode = "block"
 fail_on = "high"
 strict = false
-vet_remote_code = true
+vet_remote_code = false
 # remote_code = ["org/trusted-repo"]
 
 [audit]

@@ -327,10 +327,21 @@ def _run(argv: list[str]) -> int:
     parser.add_argument(
         "--strict", action="store_true", default=None, help="refuse unvouched loads"
     )
-    parser.add_argument(
+    vet_group = parser.add_mutually_exclusive_group()
+    vet_group.add_argument(
+        "--vet-remote-code",
+        dest="vet_remote_code",
+        action="store_const",
+        const=True,
+        default=None,
+        help="vet unallowlisted trust_remote_code files with Buckthorn instead of failing closed",
+    )
+    vet_group.add_argument(
         "--no-vet-remote-code",
-        action="store_true",
-        help="do not vet unallowlisted trust_remote_code files with Buckthorn",
+        dest="vet_remote_code",
+        action="store_const",
+        const=False,
+        help="refuse unallowlisted trust_remote_code files fail-closed (default)",
     )
     parser.add_argument(
         "--remote-code",
@@ -395,8 +406,8 @@ def _run(argv: list[str]) -> int:
         cfg.guard.fail_on = args.fail_on
     if args.strict is True:
         cfg.guard.strict = True
-    if args.no_vet_remote_code:
-        cfg.guard.vet_remote_code = False
+    if args.vet_remote_code is not None:
+        cfg.guard.vet_remote_code = args.vet_remote_code
 
     if args.no_audit_log:
         cfg.audit_enabled = False

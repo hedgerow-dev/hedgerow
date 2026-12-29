@@ -119,7 +119,7 @@ private struct ProtectionSettingsTab: View {
                 }
 
                 Toggle("Vet Hugging Face remote Python code", isOn: Binding(
-                    get: { state.config?.guardConfig.vetRemoteCode ?? true },
+                    get: { state.config?.guardConfig.vetRemoteCode ?? false },
                     set: { val in Task { await state.updateConfig(key: "guard.vet_remote_code", value: val ? "true" : "false") } }
                 ))
 

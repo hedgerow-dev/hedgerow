@@ -30,7 +30,8 @@ def test_defaults_with_empty_xdg(monkeypatch, tmp_path):
     assert cfg.proxy.host == "127.0.0.1"
     assert cfg.proxy.port == 8787
     assert cfg.guard.enabled is True
-    assert cfg.guard.vet_remote_code is True
+    assert cfg.guard.vet_remote_code is False
+    assert "vet_remote_code = false" in starter_config_toml()
     assert cfg.proxy.effective_cache_dir() == tmp_path / "cache" / "hedgerow" / "proxy"
     assert cfg.effective_audit_log() == tmp_path / "state" / "hedgerow" / "audit.jsonl"
 
