@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-29
+
+- Changed `guard.vet_remote_code` default to `false` (fail closed on unallowlisted `trust_remote_code` repos unless opted in via `--vet-remote-code` or `vet_remote_code = true`), and updated `starter_config_toml()`, `README.md`, and `Hedgerow.app` settings fallback.
+- Added mutually exclusive `--vet-remote-code` / `--no-vet-remote-code` CLI flags on `hedgerow run`.
+- Requires Buckthorn `>=0.6.5` (adds `BKT-HF-011..013`, cloud storage SDK client detection, and Linux runtime credential path rules).
+
 ## 0.1.3 - 2026-12-25
 
 - Requires Buckthorn 0.6.4 (optional `ProxyConfig.auth_nonce` enforcing `X-Hedgerow-Nonce` on `/healthz` and `/events`).
