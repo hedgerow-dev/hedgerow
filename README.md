@@ -17,11 +17,11 @@ hedgerow run -- pip install requests
 hedgerow run -- python train.py
 ```
 
-`hedgerow run` starts Buckthorn's localhost proxy for PyPI, npm, and Hugging Face Hub (setting `PIP_INDEX_URL`, `UV_DEFAULT_INDEX`, `PDM_PYPI_URL`, `npm_config_registry`, `BUN_CONFIG_REGISTRY`, `YARN_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `HF_ENDPOINT`, and `HF_HUB_DISABLE_XET=1`). It also turns on `hayward.guard` through a temporary `sitecustomize.py` on `PYTHONPATH`, with `--vet-remote-code` on by default.
+`hedgerow run` starts Buckthorn's localhost proxy for PyPI, npm, and Hugging Face Hub (setting `PIP_INDEX_URL`, `UV_DEFAULT_INDEX`, `PDM_PYPI_URL`, `npm_config_registry`, `BUN_CONFIG_REGISTRY`, `YARN_REGISTRY`, `YARN_NPM_REGISTRY_SERVER`, `HF_ENDPOINT`, and `HF_HUB_DISABLE_XET=1`). It also turns on `hayward.guard` through a temporary `sitecustomize.py` on `PYTHONPATH`, refusing unallowlisted `trust_remote_code` by default (pass `--vet-remote-code` to vet unallowlisted remote code with Buckthorn instead).
 
 Flagged, unverified, and known-malware downloads get HTTP 403 before bytes hit disk. Unsafe `pickle.load`, `torch.load`, `joblib.load`, and `numpy.load(allow_pickle=True)` calls are refused before code runs.
 
-Pass `--fresh` to bypass local `pip`, `uv`, and `npm` caches, or `--no-proxy`, `--no-guard`, or `--no-vet-remote-code` to turn off one layer.
+Pass `--fresh` to bypass local `pip`, `uv`, and `npm` caches, `--vet-remote-code` to vet unallowlisted remote code with Buckthorn, or `--no-proxy` / `--no-guard` to turn off one layer.
 
 ## Repo and workstation audits
 

@@ -183,7 +183,7 @@ with open({str(out_file)!r}, "w") as f:
     assert data["env"]["HF_ENDPOINT"].endswith("/hf")
     assert data["env"]["HF_HUB_DISABLE_XET"] == "1"
     assert data["guard"] == "on"
-    assert data["vet"] == "1"
+    assert data["vet"] == "0"
     assert data["blocked"] is True
 
 
@@ -486,7 +486,7 @@ def test_config_set_valid_invalid_and_symlink(monkeypatch, tmp_path, capsys):
     assert main(["config", "set", "guard.mode", "warn"]) == 0
     assert main(["config", "set", "guard.fail_on", "medium"]) == 0
     assert main(["config", "set", "guard.strict", "true"]) == 0
-    assert main(["config", "set", "guard.vet_remote_code", "false"]) == 0
+    assert main(["config", "set", "guard.vet_remote_code", "true"]) == 0
     assert main(["config", "set", "guard.remote_code", "org/a, org/b"]) == 0
     capsys.readouterr()
 
@@ -498,7 +498,7 @@ def test_config_set_valid_invalid_and_symlink(monkeypatch, tmp_path, capsys):
     assert shown["guard"]["mode"] == "warn"
     assert shown["guard"]["fail_on"] == "medium"
     assert shown["guard"]["strict"] is True
-    assert shown["guard"]["vet_remote_code"] is False
+    assert shown["guard"]["vet_remote_code"] is True
     assert shown["guard"]["remote_code"] == ["org/a", "org/b"]
 
     # Control char DEL (\x7f) is escaped cleanly and round-trips through TOML.
@@ -961,3 +961,35 @@ def test_group_c_cli_allow_last_quoting_and_hook_fail_closed(monkeypatch, tmp_pa
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert main(["hook", "antigravity"]) == 0
     assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+
+def test_run_vet_remote_code_flags_override_default_and_config(monkeypatch, tmp_path):
+    _isolate_xdg(monkeypatch, tmp_path)
+    out_file = tmp_path / "vet.json"
+    code = (
+        f"import json, os; json.dump({{'vet': os.environ.get('HAYWARD_GUARD_VET_REMOTE_CODE')}}, "
+        f"open({str(out_file)!r}, 'w'))"
+    )
+
+    assert main(["run", "--no-proxy", "--vet-remote-code", "--", sys.executable, "-c", code]) == 0
+    assert json.loads(out_file.read_text())["vet"] == "1"
+
+    cfg_path = tmp_path / "hedgerow.toml"
+    cfg_path.write_text("[guard]\nvet_remote_code = true\n", encoding="utf-8")
+    assert (
+        main(
+            [
+                "run",
+                "--no-proxy",
+                "--config",
+                str(cfg_path),
+                "--no-vet-remote-code",
+                "--",
+                sys.executable,
+                "-c",
+                code,
+            ]
+        )
+        == 0
+    )
+    assert json.loads(out_file.read_text())["vet"] == "0"
